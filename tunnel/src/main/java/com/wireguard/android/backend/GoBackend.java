@@ -333,7 +333,13 @@ public final class GoBackend implements Backend {
                     }
                 }));
                 proxyClient = client;
-                final InetEndpoint relayEndpoint = InetEndpoint.parse("127.0.0.1:" + client.getUdpPort());
+                final InetEndpoint relayEndpoint;
+                try {
+                    relayEndpoint = client.getRelayEndpoint();
+                } catch (final com.wireguard.config.ParseException e) {
+                    throw new BackendException(Reason.TLS_PROXY_ERROR,
+                            e.getMessage() != null ? e.getMessage() : e.toString());
+                }
                 Log.i(TAG, "TLS proxy active; overriding all peer endpoints with " + relayEndpoint);
                 goConfig = config.toWgUserspaceString(relayEndpoint);
             } else {

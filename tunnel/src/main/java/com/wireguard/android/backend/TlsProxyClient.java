@@ -85,8 +85,11 @@ public final class TlsProxyClient implements Closeable {
     public TlsProxyClient(final VpnService vpnService, final InetEndpoint server,
                           @Nullable final String tlsHostname, @Nullable final String pinnedPubkeys)
             throws IOException, GeneralSecurityException {
+        // Bind to the IPv4 loopback explicitly: Android's InetAddress.getLoopbackAddress() returns
+        // the IPv6 ::1, but the relay endpoint handed to WireGuard is the IPv4 127.0.0.1, and an
+        // IPv6-only socket never receives datagrams addressed to 127.0.0.1.
         udpSocket = new DatagramSocket(null);
-        udpSocket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+        udpSocket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), 0));
         vpnService.protect(udpSocket);
         Log.i(TAG, "UDP relay listening on " + udpSocket.getLocalSocketAddress()
                 + "; WireGuard peer endpoint must point here");
@@ -154,6 +157,20 @@ public final class TlsProxyClient implements Closeable {
      */
     public int getUdpPort() {
         return udpSocket.getLocalPort();
+    }
+
+    /**
+     * Returns the exact endpoint the WireGuard peer must send its packets to, derived from the
+     * socket's own bound address so that the address family can never drift from the listener.
+     *
+     * @return the relay's bound loopback endpoint
+     * @throws ParseException if the bound address cannot be represented as an endpoint
+     */
+    public InetEndpoint getRelayEndpoint() throws ParseException {
+        final InetSocketAddress local = (InetSocketAddress) udpSocket.getLocalSocketAddress();
+        final String host = local.getAddress().getHostAddress();
+        final String formattedHost = host.indexOf(':') >= 0 ? '[' + host + ']' : host;
+        return InetEndpoint.parse(formattedHost + ':' + local.getPort());
     }
 
     /**
