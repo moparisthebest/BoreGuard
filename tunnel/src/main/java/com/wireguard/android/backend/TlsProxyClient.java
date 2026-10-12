@@ -302,9 +302,14 @@ public final class TlsProxyClient implements Closeable {
     }
 
     private void relayUdpToTls() {
-        final byte[] buffer = new byte[MAX_FRAME_SIZE];
+        // One frame buffer per relay thread, laid out like wireguard-proxy's 2050-byte scratch
+        // buffer: datagrams are received into frame[2..] so the 2-byte length prefix can be
+        // written in front of the payload and the whole frame handed to the TLS socket in a
+        // single write. No per-packet allocations.
+        final byte[] frame = new byte[2 + MAX_FRAME_SIZE];
+        final DatagramPacket packet = new DatagramPacket(frame, 2, MAX_FRAME_SIZE);
         while (!closed.get()) {
-            final DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+            packet.setLength(MAX_FRAME_SIZE);
             try {
                 udpSocket.receive(packet);
             } catch (final IOException e) {
@@ -330,13 +335,13 @@ public final class TlsProxyClient implements Closeable {
                 continue;
             }
             if (directAddress != null) {
-                routeOutgoing(packet.getData(), packet.getOffset(), packet.getLength());
+                routeOutgoing(frame, packet.getLength());
             } else {
-                sendOverTls(packet.getData(), packet.getOffset(), packet.getLength());
+                sendOverTls(frame, packet.getLength());
                 if (TRACE_LOGGING) {
                     Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
-                            + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
-                            + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+                            + " (" + wgMessageType(frame, 2) + ") sha1="
+                            + sha1Base64(frame, 2, packet.getLength()));
                 }
             }
         }
@@ -344,38 +349,40 @@ public final class TlsProxyClient implements Closeable {
     }
 
     private void relayTlsToUdp() {
-        final byte[] header = new byte[2];
+        // Mirrors the outgoing layout: the frame length is read into frame[0..2] and the payload
+        // into frame[2..], so each received frame is forwarded straight out of the buffer with
+        // no per-frame allocation.
+        final byte[] frame = new byte[2 + MAX_FRAME_SIZE];
         Socket current = tlsSocket;
         if (current == null || current.isClosed())
             return;
         try {
             final DataInputStream input = new DataInputStream(current.getInputStream());
             while (!closed.get() && current == tlsSocket && !current.isClosed()) {
-                if (!readFully(input, header, header.length)) {
+                if (!readFully(input, frame, 0, 2)) {
                     if (!closed.get())
                         Log.w(TAG, "TLS proxy closed the connection (EOF at frame header)");
                     break;
                 }
-                final int length = (header[0] & 0xff) << 8 | (header[1] & 0xff);
+                final int length = (frame[0] & 0xff) << 8 | (frame[1] & 0xff);
                 if (length == 0 || length > MAX_FRAME_SIZE) {
                     Log.w(TAG, "Received invalid datagram length " + length + " from proxy; dropping TLS");
                     break;
                 }
-                final byte[] payload = new byte[length];
-                if (!readFully(input, payload, payload.length)) {
+                if (!readFully(input, frame, 2, length)) {
                     if (!closed.get())
                         Log.w(TAG, "TLS proxy closed the connection mid-frame");
                     break;
                 }
-                if (!forwardToWg(payload, 0, payload.length)) {
+                if (!forwardToWg(frame, 2, length)) {
                     Log.d(TAG, "Dropping " + length + " B from proxy: no WireGuard peer locked yet"
-                            + " sha1=" + sha1Base64(payload, 0, payload.length));
+                            + " sha1=" + sha1Base64(frame, 2, length));
                     continue;
                 }
                 onTlsResponse();
                 if (TRACE_LOGGING) {
                     Log.d(TAG, "TLS -> WireGuard: " + length + " B ("
-                            + wgMessageType(payload, 0) + ") sha1=" + sha1Base64(payload, 0, length));
+                            + wgMessageType(frame, 2) + ") sha1=" + sha1Base64(frame, 2, length));
                 }
             }
         } catch (final IOException e) {
@@ -393,10 +400,12 @@ public final class TlsProxyClient implements Closeable {
      * Routes an outgoing datagram when "Try UDP first" is enabled: the datagram is always sent
      * directly to the peer first, since that send never blocks, and handshakes are additionally
      * sent through the TLS proxy. The first path to answer a handshake wins the race; until the
-     * next handshake, packets follow whichever path won.
+     * next handshake, packets follow whichever path won. The datagram payload sits at
+     * {@code frame[2..]}, leaving the first two bytes for the length prefix written by
+     * {@link #writeFrame}.
      */
-    private void routeOutgoing(final byte[] data, final int offset, final int length) {
-        final boolean isInitiation = length > 0 && data[offset] == WG_TYPE_HANDSHAKE_INITIATION;
+    private void routeOutgoing(final byte[] frame, final int length) {
+        final boolean isInitiation = length > 0 && frame[2] == WG_TYPE_HANDSHAKE_INITIATION;
         if (isInitiation)
             raceOpen.set(true);
         final Socket tls = tlsSocket;
@@ -404,13 +413,13 @@ public final class TlsProxyClient implements Closeable {
         // TLS is the winning path, data packets skip the direct send; if the TLS connection died,
         // they go direct too and reconnect TLS below.
         if (isInitiation || activePath != ActivePath.TLS || tls == null)
-            sendDirect(data, offset, length);
+            sendDirect(frame, length);
         if (tls != null) {
             try {
-                writeFrame(data, offset, length);
+                writeFrame(frame, length);
                 if (TRACE_LOGGING) {
                     Log.d(TAG, "WireGuard -> TLS: " + length + " B to " + server
-                            + " (" + wgMessageType(data, offset) + ") sha1=" + sha1Base64(data, offset, length));
+                            + " (" + wgMessageType(frame, 2) + ") sha1=" + sha1Base64(frame, 2, length));
                 }
             } catch (final IOException e) {
                 if (!closed.get()) {
@@ -422,12 +431,12 @@ public final class TlsProxyClient implements Closeable {
             // Handshakes always race over TLS as well. When TLS is the winning path, data
             // packets reconnect it too; the connect blocks the relay loop, which is fine, as
             // WireGuard packets simply queue in the relay socket in the meantime.
-            sendOverTls(data, offset, length);
+            sendOverTls(frame, length);
         }
     }
 
     /** Sends a datagram over TLS, connecting first if needed; failures are logged and dropped. */
-    private void sendOverTls(final byte[] data, final int offset, final int length) {
+    private void sendOverTls(final byte[] frame, final int length) {
         try {
             ensureConnected();
         } catch (final IOException e) {
@@ -436,7 +445,7 @@ public final class TlsProxyClient implements Closeable {
             return;
         }
         try {
-            writeFrame(data, offset, length);
+            writeFrame(frame, length);
         } catch (final IOException e) {
             if (!closed.get()) {
                 Log.w(TAG, "TLS write failed: " + e);
@@ -446,7 +455,7 @@ public final class TlsProxyClient implements Closeable {
     }
 
     /** Sends a datagram to the peer's direct endpoint; failures are logged and the packet dropped. */
-    private void sendDirect(final byte[] data, final int offset, final int length) {
+    private void sendDirect(final byte[] frame, final int length) {
         final DatagramSocket socket;
         try {
             socket = ensureDirectSocket();
@@ -455,10 +464,12 @@ public final class TlsProxyClient implements Closeable {
             return;
         }
         try {
-            socket.send(new DatagramPacket(data, offset, length, directAddress));
+            // The payload starts at frame[2]; the length prefix slots (if already written) are
+            // not part of the datagram.
+            socket.send(new DatagramPacket(frame, 2, length, directAddress));
             if (TRACE_LOGGING) {
                 Log.d(TAG, "WireGuard -> UDP (direct): " + length + " B to " + directAddress
-                        + " (" + wgMessageType(data, offset) + ") sha1=" + sha1Base64(data, offset, length));
+                        + " (" + wgMessageType(frame, 2) + ") sha1=" + sha1Base64(frame, 2, length));
             }
         } catch (final IOException e) {
             // Transient failures (no network at the moment, an ICMP unreachable reported back)
@@ -506,8 +517,9 @@ public final class TlsProxyClient implements Closeable {
     /** Relays datagrams received directly from the peer back to WireGuard and races the paths. */
     private void relayDirectToWg() {
         final byte[] buffer = new byte[MAX_FRAME_SIZE];
+        final DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
         while (!closed.get()) {
-            final DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+            packet.setLength(buffer.length);
             try {
                 ensureDirectSocket().receive(packet);
             } catch (final IOException e) {
@@ -575,30 +587,33 @@ public final class TlsProxyClient implements Closeable {
         return true;
     }
 
-    private static boolean readFully(final InputStream input, final byte[] buffer, final int length) throws IOException {
-        int offset = 0;
-        while (offset < length) {
-            final int count = input.read(buffer, offset, length - offset);
+    private static boolean readFully(final InputStream input, final byte[] buffer, final int offset,
+                                     final int length) throws IOException {
+        int off = offset;
+        while (off < offset + length) {
+            final int count = input.read(buffer, off, offset + length - off);
             if (count < 0)
                 return false;
-            offset += count;
+            off += count;
         }
         return true;
     }
 
-    private void writeFrame(final byte[] data, final int offset, final int length) throws IOException {
+    private void writeFrame(final byte[] frame, final int length) throws IOException {
         if (length == 0 || length > MAX_FRAME_SIZE) {
             Log.w(TAG, "Not sending frame of invalid length " + length + " to proxy"
-                    + " sha1=" + sha1Base64(data, offset, length));
+                    + " sha1=" + sha1Base64(frame, 2, length));
             return;
         }
         final Socket s = tlsSocket;
         if (s == null || s.isClosed())
             throw new IOException("TLS not connected");
+        // The payload sits at frame[2..] with the first two bytes reserved for the length prefix,
+        // so the whole frame goes out in a single write instead of three separate ones.
+        frame[0] = (byte) (length >>> 8 & 0xff);
+        frame[1] = (byte) (length & 0xff);
         final OutputStream output = s.getOutputStream();
-        output.write(length >>> 8 & 0xff);
-        output.write(length & 0xff);
-        output.write(data, offset, length);
+        output.write(frame, 0, length + 2);
         output.flush();
     }
 
