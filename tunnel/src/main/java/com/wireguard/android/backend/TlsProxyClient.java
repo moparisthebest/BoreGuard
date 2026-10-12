@@ -219,7 +219,8 @@ public final class TlsProxyClient implements Closeable {
                 break;
             }
             Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
-                    + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ')');
+                    + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
+                    + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
         }
         Log.i(TAG, "UDP -> TLS thread exited");
     }
@@ -250,12 +251,13 @@ public final class TlsProxyClient implements Closeable {
                     target = peer;
                 }
                 if (target == null) {
-                    Log.d(TAG, "Dropping " + length + " B from proxy: no WireGuard peer locked yet");
+                    Log.d(TAG, "Dropping " + length + " B from proxy: no WireGuard peer locked yet"
+                            + " sha1=" + sha1Base64(payload, 0, payload.length));
                     continue;
                 }
                 udpSocket.send(new DatagramPacket(payload, payload.length, target));
                 Log.d(TAG, "TLS -> UDP: " + length + " B to " + target
-                        + " (" + wgMessageType(payload, 0) + ')');
+                        + " (" + wgMessageType(payload, 0) + ") sha1=" + sha1Base64(payload, 0, length));
             }
         } catch (final IOException e) {
             if (!closed.get())
@@ -278,7 +280,8 @@ public final class TlsProxyClient implements Closeable {
 
     private void writeFrame(final byte[] data, final int offset, final int length) throws IOException {
         if (length == 0 || length > MAX_FRAME_SIZE) {
-            Log.w(TAG, "Not sending frame of invalid length " + length + " to proxy");
+            Log.w(TAG, "Not sending frame of invalid length " + length + " to proxy"
+                    + " sha1=" + sha1Base64(data, offset, length));
             return;
         }
         final OutputStream output = tlsSocket.getOutputStream();
@@ -303,6 +306,22 @@ public final class TlsProxyClient implements Closeable {
                 return "transport data";
             default:
                 return "unknown type " + (data[offset] & 0xff);
+        }
+    }
+
+    /**
+     * Base64-encoded SHA-1 of a datagram payload, so packets can be matched between the client and
+     * the proxy server logs to prove the relay does not corrupt them.
+     */
+    private static String sha1Base64(final byte[] data, final int offset, final int length) {
+        if (offset < 0 || length < 0 || offset + length > data.length)
+            return "<out-of-range>";
+        try {
+            final MessageDigest digest = MessageDigest.getInstance("SHA-1");
+            digest.update(data, offset, length);
+            return Base64.encodeToString(digest.digest(), Base64.NO_WRAP);
+        } catch (final GeneralSecurityException e) {
+            return "<unavailable>";
         }
     }
 
