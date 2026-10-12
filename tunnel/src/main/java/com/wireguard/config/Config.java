@@ -174,11 +174,25 @@ public final class Config {
      * @return the {@code Config} represented as a series of "key=value" lines
      */
     public String toWgUserspaceString() {
+        return toWgUserspaceString(null);
+    }
+
+    /**
+     * Serializes the {@code Config} for use with the WireGuard cross-platform userspace API,
+     * overriding the endpoint of every peer with the supplied relay endpoint. This is used when the
+     * tunnel's packets are proxied over TLS: each peer is told to send its packets to the local
+     * relay, which forwards them to the proxy server.
+     *
+     * @param relayEndpoint the endpoint (e.g. a local UDP relay) that every peer should use, or
+     *                      {@code null} to use each peer's configured endpoint
+     * @return the {@code Config} represented as a series of "key=value" lines
+     */
+    public String toWgUserspaceString(@Nullable final InetEndpoint relayEndpoint) {
         final StringBuilder sb = new StringBuilder();
         sb.append(interfaze.toWgUserspaceString());
         sb.append("replace_peers=true\n");
         for (final Peer peer : peers)
-            sb.append(peer.toWgUserspaceString());
+            sb.append(peer.toWgUserspaceString(relayEndpoint));
         return sb.toString();
     }
 

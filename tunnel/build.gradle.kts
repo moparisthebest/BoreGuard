@@ -17,7 +17,9 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    namespace = "${pkg}.tunnel"
+    // Hard-coded for the same reason as in :ui — the tunnel code against `com.wireguard.android`
+    // would break if this followed a configurable package name.
+    namespace = "com.wireguard.android.tunnel"
     defaultConfig {
         minSdk = 24
     }

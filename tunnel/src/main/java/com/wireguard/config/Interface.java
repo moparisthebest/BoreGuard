@@ -46,6 +46,10 @@ public final class Interface {
     private final KeyPair keyPair;
     private final Optional<Integer> listenPort;
     private final Optional<Integer> mtu;
+    private final boolean proxiedTunnel;
+    private final Optional<InetEndpoint> proxyServer;
+    private final Optional<String> proxyTlsHostname;
+    private final Optional<String> proxyPinnedPubkey;
 
     private Interface(final Builder builder) {
         // Defensively copy to ensure immutability even if the Builder is reused.
@@ -57,6 +61,10 @@ public final class Interface {
         keyPair = Objects.requireNonNull(builder.keyPair, "Interfaces must have a private key");
         listenPort = builder.listenPort;
         mtu = builder.mtu;
+        proxiedTunnel = builder.proxiedTunnel;
+        proxyServer = builder.proxyServer;
+        proxyTlsHostname = builder.proxyTlsHostname;
+        proxyPinnedPubkey = builder.proxyPinnedPubkey;
     }
 
     /**
@@ -95,6 +103,18 @@ public final class Interface {
                 case "privatekey":
                     builder.parsePrivateKey(attribute.getValue());
                     break;
+                case "proxiedtunnel":
+                    builder.parseProxiedTunnel(attribute.getValue());
+                    break;
+                case "proxyserver":
+                    builder.parseProxyServer(attribute.getValue());
+                    break;
+                case "proxytlshostname":
+                    builder.setProxyTlsHostname(attribute.getValue());
+                    break;
+                case "proxypinnedpubkey":
+                    builder.setProxyPinnedPubkey(attribute.getValue());
+                    break;
                 default:
                     throw new BadConfigException(Section.INTERFACE, Location.TOP_LEVEL,
                             Reason.UNKNOWN_ATTRIBUTE, attribute.getKey());
@@ -115,7 +135,11 @@ public final class Interface {
                 && includedApplications.equals(other.includedApplications)
                 && keyPair.equals(other.keyPair)
                 && listenPort.equals(other.listenPort)
-                && mtu.equals(other.mtu);
+                && mtu.equals(other.mtu)
+                && proxiedTunnel == other.proxiedTunnel
+                && proxyServer.equals(other.proxyServer)
+                && proxyTlsHostname.equals(other.proxyTlsHostname)
+                && proxyPinnedPubkey.equals(other.proxyPinnedPubkey);
     }
 
     /**
@@ -195,6 +219,47 @@ public final class Interface {
         return mtu;
     }
 
+    /**
+     * Returns whether all tunnel packets should be sent to a TLS proxy server instead of directly
+     * over UDP. Only supported by the userspace backend.
+     *
+     * @return {@code true} if the tunnel should be proxied over TLS
+     */
+    public boolean isProxiedTunnel() {
+        return proxiedTunnel;
+    }
+
+    /**
+     * Returns the host:port of the TLS proxy server that the tunnel's packets will be forwarded to.
+     *
+     * @return the proxy server endpoint, or {@code Optional.empty()} if none is configured
+     */
+    public Optional<InetEndpoint> getProxyServer() {
+        return proxyServer;
+    }
+
+    /**
+     * Returns the hostname used for TLS SNI (and pinning defaults) when connecting to the proxy
+     * server. If absent, the hostname part of the proxy server endpoint is used when it is not an
+     * IP literal.
+     *
+     * @return the TLS hostname, or {@code Optional.empty()} if none is configured
+     */
+    public Optional<String> getProxyTlsHostname() {
+        return proxyTlsHostname;
+    }
+
+    /**
+     * Returns the semicolon-separated list of {@code sha256//...} pinned public keys. If present
+     * and non-empty, the proxy server's certificate public key must match one of them; otherwise
+     * any certificate is accepted.
+     *
+     * @return the pinned server keys, or {@code Optional.empty()} if none are configured
+     */
+    public Optional<String> getProxyPinnedPubkey() {
+        return proxyPinnedPubkey;
+    }
+
     @Override
     public int hashCode() {
         int hash = 1;
@@ -205,6 +270,10 @@ public final class Interface {
         hash = 31 * hash + keyPair.hashCode();
         hash = 31 * hash + listenPort.hashCode();
         hash = 31 * hash + mtu.hashCode();
+        hash = 31 * hash + (proxiedTunnel ? 1231 : 1237);
+        hash = 31 * hash + proxyServer.hashCode();
+        hash = 31 * hash + proxyTlsHostname.hashCode();
+        hash = 31 * hash + proxyPinnedPubkey.hashCode();
         return hash;
     }
 
@@ -244,6 +313,12 @@ public final class Interface {
             sb.append("IncludedApplications = ").append(Attribute.join(includedApplications)).append('\n');
         listenPort.ifPresent(lp -> sb.append("ListenPort = ").append(lp).append('\n'));
         mtu.ifPresent(m -> sb.append("MTU = ").append(m).append('\n'));
+        if (proxiedTunnel) {
+            sb.append("ProxiedTunnel = true\n");
+            proxyServer.ifPresent(ep -> sb.append("ProxyServer = ").append(ep).append('\n'));
+            proxyTlsHostname.ifPresent(h -> sb.append("ProxyTlsHostname = ").append(h).append('\n'));
+            proxyPinnedPubkey.ifPresent(p -> sb.append("ProxyPinnedPubkey = ").append(p).append('\n'));
+        }
         sb.append("PrivateKey = ").append(keyPair.getPrivateKey().toBase64()).append('\n');
         return sb.toString();
     }
@@ -279,6 +354,14 @@ public final class Interface {
         private Optional<Integer> listenPort = Optional.empty();
         // Defaults to not present.
         private Optional<Integer> mtu = Optional.empty();
+        // Defaults to not enabled.
+        private boolean proxiedTunnel = false;
+        // Defaults to not present.
+        private Optional<InetEndpoint> proxyServer = Optional.empty();
+        // Defaults to not present.
+        private Optional<String> proxyTlsHostname = Optional.empty();
+        // Defaults to not present.
+        private Optional<String> proxyPinnedPubkey = Optional.empty();
 
         public Builder addAddress(final InetNetwork address) {
             addresses.add(address);
@@ -317,6 +400,9 @@ public final class Interface {
             if (!includedApplications.isEmpty() && !excludedApplications.isEmpty())
                 throw new BadConfigException(Section.INTERFACE, Location.INCLUDED_APPLICATIONS,
                         Reason.INVALID_KEY, null);
+            if (proxiedTunnel && proxyServer.isEmpty())
+                throw new BadConfigException(Section.INTERFACE, Location.PROXY_SERVER,
+                        Reason.MISSING_ATTRIBUTE, null);
             return new Interface(this);
         }
 
@@ -397,6 +483,39 @@ public final class Interface {
             } catch (final KeyFormatException e) {
                 throw new BadConfigException(Section.INTERFACE, Location.PRIVATE_KEY, e);
             }
+        }
+
+        public Builder setProxiedTunnel(final boolean proxiedTunnel) {
+            this.proxiedTunnel = proxiedTunnel;
+            return this;
+        }
+
+        public Builder parseProxiedTunnel(final String proxiedTunnel) throws BadConfigException {
+            if ("true".equalsIgnoreCase(proxiedTunnel))
+                return setProxiedTunnel(true);
+            if ("false".equalsIgnoreCase(proxiedTunnel))
+                return setProxiedTunnel(false);
+            throw new BadConfigException(Section.INTERFACE, Location.PROXY_SERVER,
+                    Reason.INVALID_VALUE, proxiedTunnel);
+        }
+
+        public Builder parseProxyServer(final String proxyServer) throws BadConfigException {
+            try {
+                this.proxyServer = Optional.of(InetEndpoint.parse(proxyServer));
+                return this;
+            } catch (final ParseException e) {
+                throw new BadConfigException(Section.INTERFACE, Location.PROXY_SERVER, e);
+            }
+        }
+
+        public Builder setProxyTlsHostname(final String hostname) {
+            proxyTlsHostname = hostname.isEmpty() ? Optional.empty() : Optional.of(hostname);
+            return this;
+        }
+
+        public Builder setProxyPinnedPubkey(final String pinnedPubkey) {
+            proxyPinnedPubkey = pinnedPubkey.isEmpty() ? Optional.empty() : Optional.of(pinnedPubkey);
+            return this;
         }
 
         public Builder setKeyPair(final KeyPair keyPair) {

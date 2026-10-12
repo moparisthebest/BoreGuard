@@ -8,6 +8,8 @@ package com.wireguard.android.backend;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.system.OsConstants;
 import android.util.Log;
@@ -48,6 +50,7 @@ public final class GoBackend implements Backend {
     @Nullable private Config currentConfig;
     @Nullable private Tunnel currentTunnel;
     private int currentTunnelHandle = -1;
+    @Nullable private TlsProxyClient proxyClient;
 
     /**
      * Public constructor for GoBackend.
@@ -273,81 +276,129 @@ public final class GoBackend implements Backend {
 
 
             dnsRetry: for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
-                // Pre-resolve IPs so they're cached when building the userspace string
-                for (final Peer peer : config.getPeers()) {
-                    final InetEndpoint ep = peer.getEndpoint().orElse(null);
-                    if (ep == null)
-                        continue;
-                    if (ep.getResolved().orElse(null) == null) {
+                if (config.getInterface().isProxiedTunnel()) {
+                    // Pre-resolve the TLS proxy server address so it's cached when connecting.
+                    final InetEndpoint proxy = config.getInterface().getProxyServer().orElseThrow(() ->
+                            new BackendException(Reason.TLS_PROXY_ERROR, "missing proxy server address"));
+                    if (proxy.getResolved().orElse(null) == null) {
                         if (i < DNS_RESOLUTION_RETRIES - 1) {
-                            Log.w(TAG, "DNS host \"" + ep.getHost() + "\" failed to resolve; trying again");
+                            Log.w(TAG, "DNS host \"" + proxy.getHost() + "\" failed to resolve; trying again");
                             Thread.sleep(1000);
                             continue dnsRetry;
                         } else
-                            throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, ep.getHost());
+                            throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, proxy.getHost());
+                    }
+                } else {
+                    // Pre-resolve IPs so they're cached when building the userspace string
+                    for (final Peer peer : config.getPeers()) {
+                        final InetEndpoint ep = peer.getEndpoint().orElse(null);
+                        if (ep == null)
+                            continue;
+                        if (ep.getResolved().orElse(null) == null) {
+                            if (i < DNS_RESOLUTION_RETRIES - 1) {
+                                Log.w(TAG, "DNS host \"" + ep.getHost() + "\" failed to resolve; trying again");
+                                Thread.sleep(1000);
+                                continue dnsRetry;
+                            } else
+                                throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, ep.getHost());
+                        }
                     }
                 }
                 break;
             }
 
-            // Build config
-            final String goConfig = config.toWgUserspaceString();
-
-            // Create the vpn tunnel with android API
-            final VpnService.Builder builder = service.getBuilder();
-            builder.setSession(tunnel.getName());
-
-            for (final String excludedApplication : config.getInterface().getExcludedApplications())
-                builder.addDisallowedApplication(excludedApplication);
-
-            for (final String includedApplication : config.getInterface().getIncludedApplications())
-                builder.addAllowedApplication(includedApplication);
-
-            for (final InetNetwork addr : config.getInterface().getAddresses())
-                builder.addAddress(addr.getAddress(), addr.getMask());
-
-            for (final InetAddress addr : config.getInterface().getDnsServers())
-                builder.addDnsServer(addr.getHostAddress());
-
-            for (final String dnsSearchDomain : config.getInterface().getDnsSearchDomains())
-                builder.addSearchDomain(dnsSearchDomain);
-
-            boolean sawDefaultRoute = false;
-            for (final Peer peer : config.getPeers()) {
-                for (final InetNetwork addr : peer.getAllowedIps()) {
-                    if (addr.getMask() == 0)
-                        sawDefaultRoute = true;
-                    builder.addRoute(addr.getAddress(), addr.getMask());
+            // Build config. When the tunnel is proxied over TLS, every peer endpoint is pointed at
+            // a local UDP relay, which forwards the packets to the proxy server over TLS.
+            final String goConfig;
+            if (config.getInterface().isProxiedTunnel()) {
+                final InetEndpoint proxy = config.getInterface().getProxyServer().get().getResolved().get();
+                final TlsProxyClient client;
+                try {
+                    client = new TlsProxyClient(service, proxy,
+                            config.getInterface().getProxyTlsHostname().orElse(null),
+                            config.getInterface().getProxyPinnedPubkey().orElse(null));
+                } catch (final Exception e) {
+                    throw new BackendException(Reason.TLS_PROXY_ERROR,
+                            e.getMessage() != null ? e.getMessage() : e.toString());
                 }
+                client.setFailureCallback(() -> new Handler(Looper.getMainLooper()).post(() -> {
+                    if (tunnel == currentTunnel && currentTunnelHandle != -1) {
+                        Log.w(TAG, "TLS proxy connection failed; bringing tunnel down");
+                        try {
+                            setStateInternal(tunnel, null, State.DOWN);
+                        } catch (final Exception e) {
+                            Log.e(TAG, "Error bringing down tunnel after TLS proxy failure", e);
+                            tunnel.onStateChange(State.DOWN);
+                        }
+                    }
+                }));
+                proxyClient = client;
+                goConfig = config.toWgUserspaceString(InetEndpoint.parse("127.0.0.1:" + client.getUdpPort()));
+            } else {
+                proxyClient = null;
+                goConfig = config.toWgUserspaceString();
             }
 
-            // "Kill-switch" semantics
-            if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
-                builder.allowFamily(OsConstants.AF_INET);
-                builder.allowFamily(OsConstants.AF_INET6);
+            try {
+                // Create the vpn tunnel with android API
+                final VpnService.Builder builder = service.getBuilder();
+                builder.setSession(tunnel.getName());
+
+                for (final String excludedApplication : config.getInterface().getExcludedApplications())
+                    builder.addDisallowedApplication(excludedApplication);
+
+                for (final String includedApplication : config.getInterface().getIncludedApplications())
+                    builder.addAllowedApplication(includedApplication);
+
+                for (final InetNetwork addr : config.getInterface().getAddresses())
+                    builder.addAddress(addr.getAddress(), addr.getMask());
+
+                for (final InetAddress addr : config.getInterface().getDnsServers())
+                    builder.addDnsServer(addr.getHostAddress());
+
+                for (final String dnsSearchDomain : config.getInterface().getDnsSearchDomains())
+                    builder.addSearchDomain(dnsSearchDomain);
+
+                boolean sawDefaultRoute = false;
+                for (final Peer peer : config.getPeers()) {
+                    for (final InetNetwork addr : peer.getAllowedIps()) {
+                        if (addr.getMask() == 0)
+                            sawDefaultRoute = true;
+                        builder.addRoute(addr.getAddress(), addr.getMask());
+                    }
+                }
+
+                // "Kill-switch" semantics
+                if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
+                    builder.allowFamily(OsConstants.AF_INET);
+                    builder.allowFamily(OsConstants.AF_INET6);
+                }
+
+                builder.setMtu(config.getInterface().getMtu().orElse(1280));
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    builder.setMetered(false);
+                service.setUnderlyingNetworks(null);
+
+                builder.setBlocking(true);
+                try (final ParcelFileDescriptor tun = builder.establish()) {
+                    if (tun == null)
+                        throw new BackendException(Reason.TUN_CREATION_ERROR);
+                    Log.d(TAG, "Go backend " + wgVersion());
+                    currentTunnelHandle = wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+                }
+                if (currentTunnelHandle < 0)
+                    throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, currentTunnelHandle);
+
+                currentTunnel = tunnel;
+                currentConfig = config;
+
+                service.protect(wgGetSocketV4(currentTunnelHandle));
+                service.protect(wgGetSocketV6(currentTunnelHandle));
+            } catch (final Exception e) {
+                closeProxyClient();
+                throw e;
             }
-
-            builder.setMtu(config.getInterface().getMtu().orElse(1280));
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                builder.setMetered(false);
-            service.setUnderlyingNetworks(null);
-
-            builder.setBlocking(true);
-            try (final ParcelFileDescriptor tun = builder.establish()) {
-                if (tun == null)
-                    throw new BackendException(Reason.TUN_CREATION_ERROR);
-                Log.d(TAG, "Go backend " + wgVersion());
-                currentTunnelHandle = wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
-            }
-            if (currentTunnelHandle < 0)
-                throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, currentTunnelHandle);
-
-            currentTunnel = tunnel;
-            currentConfig = config;
-
-            service.protect(wgGetSocketV4(currentTunnelHandle));
-            service.protect(wgGetSocketV6(currentTunnelHandle));
         } else {
             if (currentTunnelHandle == -1) {
                 Log.w(TAG, "Tunnel already down");
@@ -358,12 +409,20 @@ public final class GoBackend implements Backend {
             currentTunnelHandle = -1;
             currentConfig = null;
             wgTurnOff(handleToClose);
+            closeProxyClient();
             try {
                 vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
             } catch (final TimeoutException ignored) { }
         }
 
         tunnel.onStateChange(state);
+    }
+
+    private void closeProxyClient() {
+        final TlsProxyClient client = proxyClient;
+        proxyClient = null;
+        if (client != null)
+            client.close();
     }
 
     /**
@@ -400,6 +459,7 @@ public final class GoBackend implements Backend {
                     owner.currentTunnel = null;
                     owner.currentTunnelHandle = -1;
                     owner.currentConfig = null;
+                    owner.closeProxyClient();
                     tunnel.onStateChange(State.DOWN);
                 }
             }

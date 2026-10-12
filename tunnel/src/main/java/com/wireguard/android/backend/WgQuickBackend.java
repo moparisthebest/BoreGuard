@@ -182,6 +182,9 @@ public final class WgQuickBackend implements Backend {
 
         Objects.requireNonNull(config, "Trying to set state up with a null config");
 
+        if (state == State.UP && config.getInterface().isProxiedTunnel())
+            throw new BackendException(Reason.PROXY_WRONG_BACKEND);
+
         final File tempFile = new File(localTemporaryDir, tunnel.getName() + ".conf");
         try (final FileOutputStream stream = new FileOutputStream(tempFile, false)) {
             stream.write(config.toWgQuickString().getBytes(StandardCharsets.UTF_8));

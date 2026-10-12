@@ -14,7 +14,11 @@ android {
         dataBinding = true
         viewBinding = true
     }
-    namespace = pkg
+    // Intentionally hard-coded: the source tree (com.wireguard.android.R imports, manifest component
+    // names) is tied to this namespace. It must NOT follow the configurable package name, or a
+    // value such as a rebranded wireguardPackageName would break compilation. `wireguardPackageName`
+    // only drives the applicationId below (and the native ANDROID_PACKAGE_NAME in :tunnel).
+    namespace = "com.wireguard.android"
     defaultConfig {
         applicationId = pkg
         minSdk = 24

@@ -57,5 +57,7 @@ public final class BackendException extends Exception {
         TUN_CREATION_ERROR,
         GO_ACTIVATION_ERROR_CODE,
         DNS_RESOLUTION_FAILURE,
+        TLS_PROXY_ERROR,
+        PROXY_WRONG_BACKEND,
     }
 }
