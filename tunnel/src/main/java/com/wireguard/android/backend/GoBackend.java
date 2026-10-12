@@ -26,7 +26,11 @@ import com.wireguard.crypto.KeyFormatException;
 import com.wireguard.util.NonNullForAll;
 
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -50,7 +54,7 @@ public final class GoBackend implements Backend {
     @Nullable private Config currentConfig;
     @Nullable private Tunnel currentTunnel;
     private int currentTunnelHandle = -1;
-    @Nullable private TlsProxyClient proxyClient;
+    private final List<TlsProxyClient> proxyClients = new ArrayList<>();
 
     /**
      * Public constructor for GoBackend.
@@ -273,38 +277,32 @@ public final class GoBackend implements Backend {
                 Log.w(TAG, "Tunnel already up");
                 return;
             }
+            closeProxyClients();
 
 
-            dnsRetry: for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
-                if (config.getInterface().isProxiedTunnel()) {
-                    // Pre-resolve the TLS proxy server address so it's cached when connecting.
-                    final InetEndpoint proxy = config.getInterface().getProxyServer().orElseThrow(() ->
-                            new BackendException(Reason.TLS_PROXY_ERROR, "missing proxy server address"));
-                    if (proxy.getResolved().orElse(null) == null) {
-                        if (i < DNS_RESOLUTION_RETRIES - 1) {
-                            Log.w(TAG, "DNS host \"" + proxy.getHost() + "\" failed to resolve; trying again");
-                            Thread.sleep(1000);
-                            continue dnsRetry;
-                        } else
-                            throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, proxy.getHost());
-                    }
-                } else {
-                    // Pre-resolve IPs so they're cached when building the userspace string
-                    for (final Peer peer : config.getPeers()) {
-                        final InetEndpoint ep = peer.getEndpoint().orElse(null);
-                        if (ep == null)
-                            continue;
-                        if (ep.getResolved().orElse(null) == null) {
-                            if (i < DNS_RESOLUTION_RETRIES - 1) {
-                                Log.w(TAG, "DNS host \"" + ep.getHost() + "\" failed to resolve; trying again");
-                                Thread.sleep(1000);
-                                continue dnsRetry;
-                            } else
-                                throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, ep.getHost());
-                        }
-                    }
+            for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
+                // Pre-resolve the host of everything the tunnel will contact, so it is cached when
+                // building the userspace string and connecting: the proxy server for proxied peers,
+                // and the peer endpoint for the rest. Identical hostnames are looked up only once.
+                final List<InetEndpoint> endpoints = new ArrayList<>();
+                for (final Peer peer : config.getPeers()) {
+                    final InetEndpoint host = peer.isProxiedTunnel()
+                            ? peer.getProxyServer().orElse(null)
+                            : peer.getEndpoint().orElse(null);
+                    if (host != null)
+                        endpoints.add(host);
                 }
-                break;
+                final Set<String> unresolved = InetEndpoint.resolveDistinctHosts(endpoints);
+                if (unresolved.isEmpty())
+                    break;
+                if (i < DNS_RESOLUTION_RETRIES - 1) {
+                    Log.w(TAG, "DNS hosts failed to resolve; trying again: "
+                            + String.join(", ", unresolved));
+                    Thread.sleep(1000);
+                } else {
+                    throw new BackendException(Reason.DNS_RESOLUTION_FAILURE,
+                            String.join(", ", unresolved));
+                }
             }
 
             try {
@@ -364,21 +362,24 @@ public final class GoBackend implements Backend {
                     if (tun == null)
                         throw new BackendException(Reason.TUN_CREATION_ERROR);
 
-                    // Build the userspace config only now, after the VPN exists: when the tunnel is
-                    // proxied over TLS, every peer endpoint is pointed at a local UDP relay that
-                    // forwards the packets to the proxy server over TLS. The relay must be created
-                    // after establish(), because VpnService.protect() cannot exempt a socket from a
-                    // VPN that has not been established yet. Creating (and connecting) the relay
-                    // before establish() leaves its TCP socket unprotected, so once the VPN comes up
-                    // the TLS connection is routed back into the very tunnel it carries and stalls.
-                    final String goConfig;
-                    if (config.getInterface().isProxiedTunnel()) {
-                        final InetEndpoint proxy = config.getInterface().getProxyServer().get().getResolved().get();
+                    // Build the userspace config only now, after the VPN exists: when peers are
+                    // proxied over TLS, each of their endpoints is pointed at a local UDP relay
+                    // that forwards the packets to the peer's proxy server over TLS. The relays
+                    // must be created after establish(), because VpnService.protect() cannot
+                    // exempt a socket from a VPN that has not been established yet. Creating (and
+                    // connecting) the relays before establish() leaves their TCP sockets
+                    // unprotected, so once the VPN comes up the TLS connections are routed back
+                    // into the very tunnel they carry and stall.
+                    final Map<Key, InetEndpoint> relayEndpoints = new HashMap<>();
+                    for (final Peer peer : config.getPeers()) {
+                        if (!peer.isProxiedTunnel())
+                            continue;
+                        final InetEndpoint proxy = peer.getProxyServer().get().getResolved().get();
                         final TlsProxyClient client;
                         try {
                             client = new TlsProxyClient(service, proxy,
-                                    config.getInterface().getProxyTlsHostname().orElse(null),
-                                    config.getInterface().getProxyPinnedPubkey().orElse(null));
+                                    peer.getProxyTlsHostname().orElse(null),
+                                    peer.getProxyPinnedPubkey().orElse(null));
                         } catch (final Exception e) {
                             throw new BackendException(Reason.TLS_PROXY_ERROR,
                                     e.getMessage() != null ? e.getMessage() : e.toString());
@@ -394,7 +395,7 @@ public final class GoBackend implements Backend {
                                 }
                             }
                         }));
-                        proxyClient = client;
+                        proxyClients.add(client);
                         final InetEndpoint relayEndpoint;
                         try {
                             relayEndpoint = client.getRelayEndpoint();
@@ -402,12 +403,11 @@ public final class GoBackend implements Backend {
                             throw new BackendException(Reason.TLS_PROXY_ERROR,
                                     e.getMessage() != null ? e.getMessage() : e.toString());
                         }
-                        Log.i(TAG, "TLS proxy active; overriding all peer endpoints with " + relayEndpoint);
-                        goConfig = config.toWgUserspaceString(relayEndpoint);
-                    } else {
-                        proxyClient = null;
-                        goConfig = config.toWgUserspaceString();
+                        Log.i(TAG, "TLS proxy active for peer " + peer.getPublicKey().toBase64()
+                                + "; overriding its endpoint with " + relayEndpoint);
+                        relayEndpoints.put(peer.getPublicKey(), relayEndpoint);
                     }
+                    final String goConfig = config.toWgUserspaceString(relayEndpoints);
 
                     Log.d(TAG, "Go backend " + wgVersion());
                     currentTunnelHandle = wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
@@ -421,7 +421,7 @@ public final class GoBackend implements Backend {
                 service.protect(wgGetSocketV4(currentTunnelHandle));
                 service.protect(wgGetSocketV6(currentTunnelHandle));
             } catch (final Exception e) {
-                closeProxyClient();
+                closeProxyClients();
                 throw e;
             }
         } else {
@@ -434,7 +434,7 @@ public final class GoBackend implements Backend {
             currentTunnelHandle = -1;
             currentConfig = null;
             wgTurnOff(handleToClose);
-            closeProxyClient();
+            closeProxyClients();
             try {
                 vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
             } catch (final TimeoutException ignored) { }
@@ -443,11 +443,10 @@ public final class GoBackend implements Backend {
         tunnel.onStateChange(state);
     }
 
-    private void closeProxyClient() {
-        final TlsProxyClient client = proxyClient;
-        proxyClient = null;
-        if (client != null)
+    private void closeProxyClients() {
+        for (final TlsProxyClient client : proxyClients)
             client.close();
+        proxyClients.clear();
     }
 
     /**
@@ -484,7 +483,7 @@ public final class GoBackend implements Backend {
                     owner.currentTunnel = null;
                     owner.currentTunnelHandle = -1;
                     owner.currentConfig = null;
-                    owner.closeProxyClient();
+                    owner.closeProxyClients();
                     tunnel.onStateChange(State.DOWN);
                 }
             }

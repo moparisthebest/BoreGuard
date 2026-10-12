@@ -133,8 +133,8 @@
                 android:layout_height="wrap_content"
                 android:contentDescription="@string/endpoint"
                 android:nextFocusUp="@id/allowed_ips_text"
-                android:nextFocusDown="@id/persistent_keepalive_text"
-                android:nextFocusForward="@id/persistent_keepalive_text"
+                android:nextFocusDown="@id/proxy_server_text"
+                android:nextFocusForward="@id/proxy_server_text"
                 android:onClick="@{ClipboardUtils::copyTextView}"
                 android:text="@{item.endpoint}"
                 android:textAppearance="?attr/textAppearanceBodyLarge"
@@ -142,6 +142,87 @@
                 app:layout_constraintStart_toStartOf="parent"
                 app:layout_constraintTop_toBottomOf="@+id/endpoint_label"
                 tools:text="192.168.0.1:51820" />
+
+            <TextView
+                android:id="@+id/proxy_server_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:labelFor="@+id/proxy_server_text"
+                android:text="@string/proxy_server"
+                android:visibility="@{item.proxiedTunnel ? android.view.View.VISIBLE : android.view.View.GONE}"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/endpoint_text" />
+
+            <TextView
+                android:id="@+id/proxy_server_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/proxy_server"
+                android:nextFocusUp="@id/endpoint_text"
+                android:nextFocusDown="@id/proxy_tls_hostname_text"
+                android:nextFocusForward="@id/proxy_tls_hostname_text"
+                android:onClick="@{ClipboardUtils::copyTextView}"
+                android:text="@{item.proxyServer}"
+                android:textAppearance="?attr/textAppearanceBodyLarge"
+                android:visibility="@{item.proxiedTunnel ? android.view.View.VISIBLE : android.view.View.GONE}"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@+id/proxy_server_label"
+                tools:text="proxy.example.com:443" />
+
+            <TextView
+                android:id="@+id/proxy_tls_hostname_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:labelFor="@+id/proxy_tls_hostname_text"
+                android:text="@string/proxy_tls_hostname"
+                android:visibility="@{item.proxiedTunnel &amp;&amp; item.proxyTlsHostname.isPresent() ? android.view.View.VISIBLE : android.view.View.GONE}"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/proxy_server_text" />
+
+            <TextView
+                android:id="@+id/proxy_tls_hostname_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/proxy_tls_hostname"
+                android:nextFocusUp="@id/proxy_server_text"
+                android:nextFocusDown="@id/proxy_pinned_pubkey_text"
+                android:nextFocusForward="@id/proxy_pinned_pubkey_text"
+                android:onClick="@{ClipboardUtils::copyTextView}"
+                android:text="@{item.proxyTlsHostname}"
+                android:textAppearance="?attr/textAppearanceBodyLarge"
+                android:visibility="@{item.proxiedTunnel &amp;&amp; item.proxyTlsHostname.isPresent() ? android.view.View.VISIBLE : android.view.View.GONE}"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@+id/proxy_tls_hostname_label"
+                tools:text="tls-proxy.example.com" />
+
+            <TextView
+                android:id="@+id/proxy_pinned_pubkey_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:labelFor="@+id/proxy_pinned_pubkey_text"
+                android:text="@string/proxy_pinned_pubkey"
+                android:visibility="@{item.proxiedTunnel &amp;&amp; item.proxyPinnedPubkey.isPresent() ? android.view.View.VISIBLE : android.view.View.GONE}"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/proxy_tls_hostname_text" />
+
+            <TextView
+                android:id="@+id/proxy_pinned_pubkey_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/proxy_pinned_pubkey"
+                android:nextFocusUp="@id/proxy_tls_hostname_text"
+                android:nextFocusDown="@id/persistent_keepalive_text"
+                android:nextFocusForward="@id/persistent_keepalive_text"
+                android:onClick="@{ClipboardUtils::copyTextView}"
+                android:text="@{item.proxyPinnedPubkey}"
+                android:textAppearance="?attr/textAppearanceBodyLarge"
+                android:visibility="@{item.proxiedTunnel &amp;&amp; item.proxyPinnedPubkey.isPresent() ? android.view.View.VISIBLE : android.view.View.GONE}"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@+id/proxy_pinned_pubkey_label"
+                tools:text="sha256//BYktL6s3Iv0YtPVo0QBBqyfbaNqDoVh1m7n8u5Ftoow=" />
 
             <TextView
                 android:id="@+id/persistent_keepalive_label"
@@ -152,14 +233,14 @@
                 android:text="@string/persistent_keepalive"
                 android:visibility="@{!item.persistentKeepalive.isPresent() ? android.view.View.GONE : android.view.View.VISIBLE}"
                 app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toBottomOf="@+id/endpoint_text" />
+                app:layout_constraintTop_toBottomOf="@+id/proxy_pinned_pubkey_text" />
 
             <TextView
                 android:id="@+id/persistent_keepalive_text"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:contentDescription="@string/persistent_keepalive"
-                android:nextFocusUp="@id/endpoint_text"
+                android:nextFocusUp="@id/proxy_pinned_pubkey_text"
                 android:nextFocusDown="@id/transfer_text"
                 android:nextFocusForward="@id/transfer_text"
                 android:onClick="@{ClipboardUtils::copyTextView}"

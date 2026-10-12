@@ -14,7 +14,15 @@ import java.net.URISyntaxException;
 import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 import androidx.annotation.Nullable;
@@ -110,6 +118,45 @@ public final class InetEndpoint {
                 }
             }
             return Optional.ofNullable(resolved);
+        }
+    }
+
+    /**
+     * Resolves the hosts of the supplied endpoints, performing a DNS lookup only once for each
+     * distinct hostname and sharing the result among endpoints that differ only in port.
+     * Endpoints whose hosts are already numeric addresses are left untouched. Because this
+     * function may perform network I/O, it must not be called from the main thread.
+     *
+     * @param endpoints the endpoints whose hosts should be resolved
+     * @return the distinct hostnames that failed to resolve
+     */
+    public static Set<String> resolveDistinctHosts(final Collection<InetEndpoint> endpoints) {
+        final Map<String, List<InetEndpoint>> byHost = new HashMap<>();
+        for (final InetEndpoint endpoint : endpoints) {
+            if (endpoint.isResolved)
+                continue;
+            byHost.computeIfAbsent(endpoint.host.toLowerCase(Locale.ENGLISH),
+                    host -> new ArrayList<>()).add(endpoint);
+        }
+        final Set<String> unresolved = new LinkedHashSet<>();
+        for (final List<InetEndpoint> group : byHost.values()) {
+            // The first endpoint of each host performs the lookup; the rest reuse its result.
+            final Optional<InetEndpoint> resolved = group.get(0).getResolved();
+            for (int i = 1; i < group.size(); ++i)
+                group.get(i).seedResolved(resolved.orElse(null));
+            if (!resolved.isPresent())
+                unresolved.add(group.get(0).host);
+        }
+        return unresolved;
+    }
+
+    /** Shares another instance's result of resolving this instance's host. */
+    private void seedResolved(@Nullable final InetEndpoint resolvedEndpoint) {
+        if (resolvedEndpoint == null)
+            return;
+        synchronized (lock) {
+            resolved = new InetEndpoint(resolvedEndpoint.getHost(), true, port);
+            lastResolution = Instant.now();
         }
     }
 

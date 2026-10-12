@@ -14,6 +14,7 @@ import com.wireguard.android.backend.Tunnel.State;
 import com.wireguard.android.util.RootShell;
 import com.wireguard.android.util.ToolsInstaller;
 import com.wireguard.config.Config;
+import com.wireguard.config.Peer;
 import com.wireguard.crypto.Key;
 import com.wireguard.util.NonNullForAll;
 
@@ -182,7 +183,7 @@ public final class WgQuickBackend implements Backend {
 
         Objects.requireNonNull(config, "Trying to set state up with a null config");
 
-        if (state == State.UP && config.getInterface().isProxiedTunnel())
+        if (state == State.UP && config.getPeers().stream().anyMatch(Peer::isProxiedTunnel))
             throw new BackendException(Reason.PROXY_WRONG_BACKEND);
 
         final File tempFile = new File(localTemporaryDir, tunnel.getName() + ".conf");

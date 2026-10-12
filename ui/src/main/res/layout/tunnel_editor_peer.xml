@@ -156,9 +156,99 @@
                     android:imeOptions="actionNext"
                     android:inputType="textNoSuggestions|textVisiblePassword"
                     android:nextFocusUp="@id/persistent_keepalive_text"
+                    android:nextFocusDown="@id/proxied_tunnel_checkbox"
+                    android:nextFocusForward="@id/proxied_tunnel_checkbox"
+                    android:text="@={item.endpoint}" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.checkbox.MaterialCheckBox
+                android:id="@+id/proxied_tunnel_checkbox"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:checked="@={item.proxiedTunnel}"
+                android:nextFocusUp="@id/endpoint_text"
+                android:nextFocusDown="@id/proxy_server_text"
+                android:nextFocusForward="@id/proxy_server_text"
+                android:text="@string/proxied_tunnel"
+                android:textAppearance="?attr/textAppearanceBodyLarge"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/endpoint_label_layout" />
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/proxy_server_layout"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:hint="@string/proxy_server"
+                android:visibility="@{item.proxiedTunnel ? View.VISIBLE : View.GONE}"
+                app:expandedHintEnabled="false"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/proxied_tunnel_checkbox">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/proxy_server_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="@string/proxy_server_hint"
+                    android:imeOptions="actionNext"
+                    android:inputType="textNoSuggestions|textVisiblePassword"
+                    android:nextFocusUp="@id/proxied_tunnel_checkbox"
+                    android:nextFocusDown="@id/proxy_tls_hostname_text"
+                    android:nextFocusForward="@id/proxy_tls_hostname_text"
+                    android:text="@={item.proxyServer}" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/proxy_tls_hostname_layout"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:hint="@string/proxy_tls_hostname"
+                android:visibility="@{item.proxiedTunnel ? View.VISIBLE : View.GONE}"
+                app:expandedHintEnabled="false"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/proxy_server_layout">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/proxy_tls_hostname_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="@string/hint_optional"
+                    android:imeOptions="actionNext"
+                    android:inputType="textNoSuggestions|textVisiblePassword"
+                    android:nextFocusUp="@id/proxy_server_text"
+                    android:nextFocusDown="@id/proxy_pinned_pubkey_text"
+                    android:nextFocusForward="@id/proxy_pinned_pubkey_text"
+                    android:text="@={item.proxyTlsHostname}" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/proxy_pinned_pubkey_layout"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:hint="@string/proxy_pinned_pubkey"
+                android:visibility="@{item.proxiedTunnel ? View.VISIBLE : View.GONE}"
+                app:expandedHintEnabled="false"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/proxy_tls_hostname_layout">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/proxy_pinned_pubkey_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="@string/proxy_pinned_pubkey_hint"
+                    android:imeOptions="actionDone"
+                    android:inputType="textNoSuggestions|textVisiblePassword"
+                    android:nextFocusUp="@id/proxy_tls_hostname_text"
                     android:nextFocusDown="@id/allowed_ips_text"
                     android:nextFocusForward="@id/allowed_ips_text"
-                    android:text="@={item.endpoint}" />
+                    android:text="@={item.proxyPinnedPubkey}" />
             </com.google.android.material.textfield.TextInputLayout>
 
             <com.google.android.material.textfield.TextInputLayout
@@ -169,7 +259,7 @@
                 android:hint="@string/allowed_ips"
                 app:layout_constraintEnd_toEndOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toBottomOf="@id/endpoint_label_layout">
+                app:layout_constraintTop_toBottomOf="@id/proxy_pinned_pubkey_layout">
 
                 <com.google.android.material.textfield.TextInputEditText
                     android:id="@+id/allowed_ips_text"
@@ -178,7 +268,7 @@
                     android:layout_alignParentStart="true"
                     android:imeOptions="actionDone"
                     android:inputType="textNoSuggestions|textVisiblePassword"
-                    android:nextFocusUp="@id/endpoint_text"
+                    android:nextFocusUp="@id/proxy_pinned_pubkey_text"
                     android:nextFocusDown="@id/selected_checkbox"
                     android:nextFocusForward="@id/selected_checkbox"
                     android:text="@={item.allowedIps}" />

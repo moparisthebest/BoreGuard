@@ -55,6 +55,34 @@ class PeerProxy : BaseObservable, Parcelable {
         }
 
     @get:Bindable
+    var proxiedTunnel: Boolean = false
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.proxiedTunnel)
+        }
+
+    @get:Bindable
+    var proxyServer: String = ""
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.proxyServer)
+        }
+
+    @get:Bindable
+    var proxyTlsHostname: String = ""
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.proxyTlsHostname)
+        }
+
+    @get:Bindable
+    var proxyPinnedPubkey: String = ""
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.proxyPinnedPubkey)
+        }
+
+    @get:Bindable
     var publicKey: String = ""
         set(value) {
             field = value
@@ -74,6 +102,10 @@ class PeerProxy : BaseObservable, Parcelable {
         endpoint = parcel.readString() ?: ""
         persistentKeepalive = parcel.readString() ?: ""
         preSharedKey = parcel.readString() ?: ""
+        proxiedTunnel = parcel.readByte() != 0.toByte()
+        proxyServer = parcel.readString() ?: ""
+        proxyTlsHostname = parcel.readString() ?: ""
+        proxyPinnedPubkey = parcel.readString() ?: ""
         publicKey = parcel.readString() ?: ""
     }
 
@@ -82,6 +114,10 @@ class PeerProxy : BaseObservable, Parcelable {
         endpoint = other.endpoint.map { it.toString() }.orElse("")
         persistentKeepalive = other.persistentKeepalive.map { it.toString() }.orElse("")
         preSharedKey = other.preSharedKey.map { it.toBase64() }.orElse("")
+        proxiedTunnel = other.isProxiedTunnel
+        proxyServer = other.proxyServer.map { it.toString() }.orElse("")
+        proxyTlsHostname = other.proxyTlsHostname.orElse("")
+        proxyPinnedPubkey = other.proxyPinnedPubkey.orElse("")
         publicKey = other.publicKey.toBase64()
     }
 
@@ -165,6 +201,10 @@ class PeerProxy : BaseObservable, Parcelable {
         if (persistentKeepalive.isNotEmpty()) builder.parsePersistentKeepalive(persistentKeepalive)
         if (preSharedKey.isNotEmpty()) builder.parsePreSharedKey(preSharedKey)
         if (publicKey.isNotEmpty()) builder.parsePublicKey(publicKey)
+        if (proxiedTunnel) builder.setProxiedTunnel(true)
+        if (proxyServer.isNotEmpty()) builder.parseProxyServer(proxyServer)
+        if (proxyTlsHostname.isNotEmpty()) builder.setProxyTlsHostname(proxyTlsHostname)
+        if (proxyPinnedPubkey.isNotEmpty()) builder.setProxyPinnedPubkey(proxyPinnedPubkey)
         return builder.build()
     }
 
@@ -205,6 +245,10 @@ class PeerProxy : BaseObservable, Parcelable {
         dest.writeString(endpoint)
         dest.writeString(persistentKeepalive)
         dest.writeString(preSharedKey)
+        dest.writeByte(if (proxiedTunnel) 1 else 0)
+        dest.writeString(proxyServer)
+        dest.writeString(proxyTlsHostname)
+        dest.writeString(proxyPinnedPubkey)
         dest.writeString(publicKey)
     }
 
