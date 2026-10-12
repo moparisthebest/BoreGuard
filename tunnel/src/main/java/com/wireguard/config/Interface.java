@@ -313,12 +313,11 @@ public final class Interface {
             sb.append("IncludedApplications = ").append(Attribute.join(includedApplications)).append('\n');
         listenPort.ifPresent(lp -> sb.append("ListenPort = ").append(lp).append('\n'));
         mtu.ifPresent(m -> sb.append("MTU = ").append(m).append('\n'));
-        if (proxiedTunnel) {
+        if (proxiedTunnel)
             sb.append("ProxiedTunnel = true\n");
-            proxyServer.ifPresent(ep -> sb.append("ProxyServer = ").append(ep).append('\n'));
-            proxyTlsHostname.ifPresent(h -> sb.append("ProxyTlsHostname = ").append(h).append('\n'));
-            proxyPinnedPubkey.ifPresent(p -> sb.append("ProxyPinnedPubkey = ").append(p).append('\n'));
-        }
+        proxyServer.ifPresent(ep -> sb.append("ProxyServer = ").append(ep).append('\n'));
+        proxyTlsHostname.ifPresent(h -> sb.append("ProxyTlsHostname = ").append(h).append('\n'));
+        proxyPinnedPubkey.ifPresent(p -> sb.append("ProxyPinnedPubkey = ").append(p).append('\n'));
         sb.append("PrivateKey = ").append(keyPair.getPrivateKey().toBase64()).append('\n');
         return sb.toString();
     }
