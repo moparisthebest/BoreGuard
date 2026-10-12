@@ -90,7 +90,8 @@ public final class TlsProxyClient implements Closeable {
         // IPv6-only socket never receives datagrams addressed to 127.0.0.1.
         udpSocket = new DatagramSocket(null);
         udpSocket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), 0));
-        vpnService.protect(udpSocket);
+        if (!vpnService.protect(udpSocket))
+            Log.w(TAG, "VpnService.protect() refused the UDP relay socket; its traffic may be routed through the VPN tunnel");
         Log.i(TAG, "UDP relay listening on " + udpSocket.getLocalSocketAddress()
                 + "; WireGuard peer endpoint must point here");
 
@@ -99,7 +100,13 @@ public final class TlsProxyClient implements Closeable {
 
         final Socket rawSocket = new Socket();
         try {
-            vpnService.protect(rawSocket);
+            // Bind to any address first: this allocates the socket file descriptor, which
+            // VpnService.protect() requires. A freshly constructed, unconnected Socket has no fd
+            // yet, so protecting it beforehand silently fails and the TLS connection is later
+            // routed back into the tunnel it carries.
+            rawSocket.bind(new InetSocketAddress(0));
+            if (!vpnService.protect(rawSocket))
+                throw new IOException("VpnService.protect() refused the relay TCP socket; the TLS connection would be routed through the VPN tunnel");
             rawSocket.setTcpNoDelay(true);
             rawSocket.connect(new InetSocketAddress(server.getHost(), server.getPort()),
                     CONNECT_TIMEOUT_MILLIS);

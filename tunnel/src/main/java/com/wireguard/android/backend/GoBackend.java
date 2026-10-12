@@ -307,46 +307,6 @@ public final class GoBackend implements Backend {
                 break;
             }
 
-            // Build config. When the tunnel is proxied over TLS, every peer endpoint is pointed at
-            // a local UDP relay, which forwards the packets to the proxy server over TLS.
-            final String goConfig;
-            if (config.getInterface().isProxiedTunnel()) {
-                final InetEndpoint proxy = config.getInterface().getProxyServer().get().getResolved().get();
-                final TlsProxyClient client;
-                try {
-                    client = new TlsProxyClient(service, proxy,
-                            config.getInterface().getProxyTlsHostname().orElse(null),
-                            config.getInterface().getProxyPinnedPubkey().orElse(null));
-                } catch (final Exception e) {
-                    throw new BackendException(Reason.TLS_PROXY_ERROR,
-                            e.getMessage() != null ? e.getMessage() : e.toString());
-                }
-                client.setFailureCallback(() -> new Handler(Looper.getMainLooper()).post(() -> {
-                    if (tunnel == currentTunnel && currentTunnelHandle != -1) {
-                        Log.w(TAG, "TLS proxy connection failed; bringing tunnel down");
-                        try {
-                            setStateInternal(tunnel, null, State.DOWN);
-                        } catch (final Exception e) {
-                            Log.e(TAG, "Error bringing down tunnel after TLS proxy failure", e);
-                            tunnel.onStateChange(State.DOWN);
-                        }
-                    }
-                }));
-                proxyClient = client;
-                final InetEndpoint relayEndpoint;
-                try {
-                    relayEndpoint = client.getRelayEndpoint();
-                } catch (final com.wireguard.config.ParseException e) {
-                    throw new BackendException(Reason.TLS_PROXY_ERROR,
-                            e.getMessage() != null ? e.getMessage() : e.toString());
-                }
-                Log.i(TAG, "TLS proxy active; overriding all peer endpoints with " + relayEndpoint);
-                goConfig = config.toWgUserspaceString(relayEndpoint);
-            } else {
-                proxyClient = null;
-                goConfig = config.toWgUserspaceString();
-            }
-
             try {
                 // Create the vpn tunnel with android API
                 final VpnService.Builder builder = service.getBuilder();
@@ -392,6 +352,52 @@ public final class GoBackend implements Backend {
                 try (final ParcelFileDescriptor tun = builder.establish()) {
                     if (tun == null)
                         throw new BackendException(Reason.TUN_CREATION_ERROR);
+
+                    // Build the userspace config only now, after the VPN exists: when the tunnel is
+                    // proxied over TLS, every peer endpoint is pointed at a local UDP relay that
+                    // forwards the packets to the proxy server over TLS. The relay must be created
+                    // after establish(), because VpnService.protect() cannot exempt a socket from a
+                    // VPN that has not been established yet. Creating (and connecting) the relay
+                    // before establish() leaves its TCP socket unprotected, so once the VPN comes up
+                    // the TLS connection is routed back into the very tunnel it carries and stalls.
+                    final String goConfig;
+                    if (config.getInterface().isProxiedTunnel()) {
+                        final InetEndpoint proxy = config.getInterface().getProxyServer().get().getResolved().get();
+                        final TlsProxyClient client;
+                        try {
+                            client = new TlsProxyClient(service, proxy,
+                                    config.getInterface().getProxyTlsHostname().orElse(null),
+                                    config.getInterface().getProxyPinnedPubkey().orElse(null));
+                        } catch (final Exception e) {
+                            throw new BackendException(Reason.TLS_PROXY_ERROR,
+                                    e.getMessage() != null ? e.getMessage() : e.toString());
+                        }
+                        client.setFailureCallback(() -> new Handler(Looper.getMainLooper()).post(() -> {
+                            if (tunnel == currentTunnel && currentTunnelHandle != -1) {
+                                Log.w(TAG, "TLS proxy connection failed; bringing tunnel down");
+                                try {
+                                    setStateInternal(tunnel, null, State.DOWN);
+                                } catch (final Exception e) {
+                                    Log.e(TAG, "Error bringing down tunnel after TLS proxy failure", e);
+                                    tunnel.onStateChange(State.DOWN);
+                                }
+                            }
+                        }));
+                        proxyClient = client;
+                        final InetEndpoint relayEndpoint;
+                        try {
+                            relayEndpoint = client.getRelayEndpoint();
+                        } catch (final com.wireguard.config.ParseException e) {
+                            throw new BackendException(Reason.TLS_PROXY_ERROR,
+                                    e.getMessage() != null ? e.getMessage() : e.toString());
+                        }
+                        Log.i(TAG, "TLS proxy active; overriding all peer endpoints with " + relayEndpoint);
+                        goConfig = config.toWgUserspaceString(relayEndpoint);
+                    } else {
+                        proxyClient = null;
+                        goConfig = config.toWgUserspaceString();
+                    }
+
                     Log.d(TAG, "Go backend " + wgVersion());
                     currentTunnelHandle = wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
                 }
