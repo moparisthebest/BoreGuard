@@ -9,6 +9,7 @@ import android.net.VpnService;
 import android.util.Base64;
 import android.util.Log;
 
+import com.wireguard.android.tunnel.BuildConfig;
 import com.wireguard.config.InetEndpoint;
 import com.wireguard.config.InetAddresses;
 import com.wireguard.config.ParseException;
@@ -48,6 +49,14 @@ import javax.net.ssl.X509TrustManager;
 @NonNullForAll
 public final class TlsProxyClient implements Closeable {
     private static final String TAG = "WireGuard/TlsProxy";
+    /**
+     * Whether per-packet trace logging (lengths and SHA-1 hashes) is compiled in on the normal
+     * relay paths. Driven by the {@code wireguardTraceLogging} Gradle property at build time;
+     * when false (the default), javac constant-folds the guarded branches away, so neither the
+     * string building nor the per-packet hashing costs anything. Error-path logging is not
+     * gated by this and stays compiled in.
+     */
+    private static final boolean TRACE_LOGGING = BuildConfig.TRACE_LOGGING;
     private static final int MAX_FRAME_SIZE = 2048;
     private static final int CONNECT_TIMEOUT_MILLIS = 10000;
     private static final byte WG_TYPE_HANDSHAKE_INITIATION = 1;
@@ -324,9 +333,11 @@ public final class TlsProxyClient implements Closeable {
                 routeOutgoing(packet.getData(), packet.getOffset(), packet.getLength());
             } else {
                 sendOverTls(packet.getData(), packet.getOffset(), packet.getLength());
-                Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
-                        + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
-                        + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+                if (TRACE_LOGGING) {
+                    Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
+                            + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
+                            + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+                }
             }
         }
         Log.i(TAG, "UDP -> TLS thread exited");
@@ -362,8 +373,10 @@ public final class TlsProxyClient implements Closeable {
                     continue;
                 }
                 onTlsResponse();
-                Log.d(TAG, "TLS -> WireGuard: " + length + " B ("
-                        + wgMessageType(payload, 0) + ") sha1=" + sha1Base64(payload, 0, length));
+                if (TRACE_LOGGING) {
+                    Log.d(TAG, "TLS -> WireGuard: " + length + " B ("
+                            + wgMessageType(payload, 0) + ") sha1=" + sha1Base64(payload, 0, length));
+                }
             }
         } catch (final IOException e) {
             if (!closed.get())
@@ -395,8 +408,10 @@ public final class TlsProxyClient implements Closeable {
         if (tls != null) {
             try {
                 writeFrame(data, offset, length);
-                Log.d(TAG, "WireGuard -> TLS: " + length + " B to " + server
-                        + " (" + wgMessageType(data, offset) + ") sha1=" + sha1Base64(data, offset, length));
+                if (TRACE_LOGGING) {
+                    Log.d(TAG, "WireGuard -> TLS: " + length + " B to " + server
+                            + " (" + wgMessageType(data, offset) + ") sha1=" + sha1Base64(data, offset, length));
+                }
             } catch (final IOException e) {
                 if (!closed.get()) {
                     Log.w(TAG, "TLS write failed: " + e);
@@ -441,8 +456,10 @@ public final class TlsProxyClient implements Closeable {
         }
         try {
             socket.send(new DatagramPacket(data, offset, length, directAddress));
-            Log.d(TAG, "WireGuard -> UDP (direct): " + length + " B to " + directAddress
-                    + " (" + wgMessageType(data, offset) + ") sha1=" + sha1Base64(data, offset, length));
+            if (TRACE_LOGGING) {
+                Log.d(TAG, "WireGuard -> UDP (direct): " + length + " B to " + directAddress
+                        + " (" + wgMessageType(data, offset) + ") sha1=" + sha1Base64(data, offset, length));
+            }
         } catch (final IOException e) {
             // Transient failures (no network at the moment, an ICMP unreachable reported back)
             // only cost this packet: WireGuard retransmits, and the same socket keeps working
@@ -509,9 +526,11 @@ public final class TlsProxyClient implements Closeable {
                 continue;
             }
             onUdpResponse();
-            Log.d(TAG, "UDP (direct) -> WireGuard: " + packet.getLength() + " B ("
-                    + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
-                    + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+            if (TRACE_LOGGING) {
+                Log.d(TAG, "UDP (direct) -> WireGuard: " + packet.getLength() + " B ("
+                        + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
+                        + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+            }
         }
         Log.i(TAG, "Direct UDP -> WireGuard thread exited");
     }
