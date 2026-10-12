@@ -34,57 +34,60 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import javax.annotation.Nullable;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
+import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
-import androidx.annotation.Nullable;
-
-/**
- * A client for the wireguard-proxy tunnel protocol. It exposes a UDP listener on
- * {@code 127.0.0.1:<port>} that the WireGuard peer is pointed at, and relays every datagram
- * received from that peer over a single TLS connection to a remote proxy server, and vice versa.
- * Datagrams are framed as a 16-bit big-endian length followed by the payload, and the client locks
- * onto the first UDP peer that sends it a datagram, exactly as described in the wireguard-proxy
- * client protocol.
- * <p>
- * Both the UDP socket and the underlying TCP socket are protected with {@link
- * VpnService#protect(Socket)}/{@link VpnService#protect(DatagramSocket)} so that their traffic
- * bypasses the VPN tunnel itself.
- */
 @NonNullForAll
 public final class TlsProxyClient implements Closeable {
     private static final String TAG = "WireGuard/TlsProxy";
     private static final int MAX_FRAME_SIZE = 2048;
     private static final int CONNECT_TIMEOUT_MILLIS = 10000;
+    private static final long RECONNECT_BACKOFF_MS = 2000;
+
+    private final VpnService vpnService;
+    private final InetEndpoint server;
+    @Nullable private final String tlsHostname;
+    @Nullable private final String pinnedPubkeys;
 
     private final DatagramSocket udpSocket;
-    private final Socket tlsSocket;
+    private volatile Socket tlsSocket;
+    private volatile Thread tlsToUdpThread;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final AtomicBoolean connecting = new AtomicBoolean();
     private final Object peerLock = new Object();
+    private long lastReconnectMs;
     @Nullable private InetSocketAddress peer;
     @Nullable private Runnable failureCallback;
 
     /**
-     * Creates a new wireguard-proxy client: binds the local UDP relay, connects to the proxy
-     * server over TLS, verifies the pinned server key (if any), and starts relaying.
+     * Creates a new wireguard-proxy client: binds the local UDP relay. The TLS connection to
+     * the proxy server is established lazily on the first WireGuard UDP packet and will be
+     * reconnected on demand if the transport fails.
      *
      * @param vpnService    the active {@link VpnService}, used to protect the sockets
      * @param server        the resolved {@code host:port} of the TLS proxy server
      * @param tlsHostname   the TLS SNI hostname, or {@code null} to derive it from the server
      * @param pinnedPubkeys a semicolon-separated list of {@code sha256//...} pinned server public
      *                      keys, or {@code null} to accept any server certificate
-     * @throws IOException              if the connection to the proxy server fails
-     * @throws GeneralSecurityException if no trusted algorithm is available or the server's
-     *                                  certificate does not match the pinned public keys
+     * @throws IOException              if the UDP relay socket cannot be bound or protected
      */
     public TlsProxyClient(final VpnService vpnService, final InetEndpoint server,
-                          @Nullable final String tlsHostname, @Nullable final String pinnedPubkeys)
-            throws IOException, GeneralSecurityException {
+                          @Nullable final String tlsHostname, @Nullable final String pinnedPubkeys) throws IOException {
+        this.vpnService = vpnService;
+        this.server = server;
+        this.tlsHostname = tlsHostname;
+        this.pinnedPubkeys = pinnedPubkeys;
+        this.tlsSocket = null;
+        this.tlsToUdpThread = null;
+        this.lastReconnectMs = 0;
+
         // Bind to the IPv4 loopback explicitly: Android's InetAddress.getLoopbackAddress() returns
         // the IPv6 ::1, but the relay endpoint handed to WireGuard is the IPv4 127.0.0.1, and an
         // IPv6-only socket never receives datagrams addressed to 127.0.0.1.
@@ -95,54 +98,8 @@ public final class TlsProxyClient implements Closeable {
         Log.i(TAG, "UDP relay listening on " + udpSocket.getLocalSocketAddress()
                 + "; WireGuard peer endpoint must point here");
 
-        Log.i(TAG, "Connecting to TLS proxy " + server
-                + (tlsHostname != null && !tlsHostname.trim().isEmpty() ? " (SNI " + tlsHostname.trim() + ')' : ""));
-
-        final Socket rawSocket = new Socket();
-        try {
-            // Bind to any address first: this allocates the socket file descriptor, which
-            // VpnService.protect() requires. A freshly constructed, unconnected Socket has no fd
-            // yet, so protecting it beforehand silently fails and the TLS connection is later
-            // routed back into the tunnel it carries.
-            rawSocket.bind(new InetSocketAddress(0));
-            if (!vpnService.protect(rawSocket))
-                throw new IOException("VpnService.protect() refused the relay TCP socket; the TLS connection would be routed through the VPN tunnel");
-            rawSocket.setTcpNoDelay(true);
-            rawSocket.connect(new InetSocketAddress(server.getHost(), server.getPort()),
-                    CONNECT_TIMEOUT_MILLIS);
-            final SSLSocket secureSocket = (SSLSocket) newInsecureSocketFactory().createSocket(
-                    rawSocket, server.getHost(), server.getPort(), true);
-            final String sniHostname = deriveSniHostname(server, tlsHostname);
-            boolean sniApplied = false;
-            if (sniHostname != null) {
-                final SSLParameters parameters = secureSocket.getSSLParameters();
-                try {
-                    parameters.setServerNames(Collections.singletonList(new SNIHostName(sniHostname)));
-                    secureSocket.setSSLParameters(parameters);
-                    sniApplied = true;
-                } catch (final IllegalArgumentException ignored) {
-                    // Invalid hostname for SNI; proceed without SNI.
-                }
-            }
-            secureSocket.startHandshake();
-            final javax.net.ssl.SSLSession session = secureSocket.getSession();
-            Log.i(TAG, "TLS handshake complete with " + server + ": " + session.getProtocol()
-                    + ' ' + session.getCipherSuite() + " (SNI " + (sniApplied ? sniHostname : "<disabled>") + ')');
-            verifyPinnedPubkeys(secureSocket, pinnedPubkeys);
-            tlsSocket = secureSocket;
-        } catch (final IOException | GeneralSecurityException e) {
-            Log.e(TAG, "Failed to connect to TLS proxy " + server + ": " + e);
-            try {
-                rawSocket.close();
-            } catch (final IOException ignored) {
-            }
-            udpSocket.close();
-            throw e;
-        }
         new Thread(this::relayUdpToTls, "wireguard-proxy-udp-to-tls").start();
-        new Thread(this::relayTlsToUdp, "wireguard-proxy-tls-to-udp").start();
-        Log.i(TAG, "Relay threads started; awaiting first WireGuard datagram on UDP port "
-                + udpSocket.getLocalPort());
+        Log.i(TAG, "UDP->TLS relay thread started; TLS will connect on first WireGuard packet");
     }
 
     @Override
@@ -150,11 +107,20 @@ public final class TlsProxyClient implements Closeable {
         if (!closed.compareAndSet(false, true))
             return;
         Log.i(TAG, "Closing relay");
-        try {
-            tlsSocket.close();
-        } catch (final IOException ignored) {
-        }
+        closeTlsInternal();
         udpSocket.close();
+    }
+
+    private void closeTlsInternal() {
+        final Socket s = tlsSocket;
+        tlsSocket = null;
+        if (s != null) {
+            try {
+                s.close();
+            } catch (final IOException ignored) {
+            }
+        }
+        tlsToUdpThread = null;
     }
 
     /**
@@ -190,6 +156,79 @@ public final class TlsProxyClient implements Closeable {
         failureCallback = callback;
     }
 
+    private synchronized void ensureConnected() throws IOException {
+        if (closed.get())
+            throw new IOException("relay closed");
+        final Socket existing = tlsSocket;
+        if (existing != null && !existing.isClosed())
+            return;
+        if (connecting.get())
+            return; // another thread is connecting
+        final long now = System.currentTimeMillis();
+        if (now - lastReconnectMs < RECONNECT_BACKOFF_MS)
+            return; // backoff to avoid tight reconnect loop
+        connecting.set(true);
+        try {
+            Log.i(TAG, "Connecting to TLS proxy " + server
+                    + (tlsHostname != null && !tlsHostname.trim().isEmpty() ? " (SNI " + tlsHostname.trim() + ')' : ""));
+            final Socket rawSocket = new Socket();
+            try {
+                // Bind to any address first: this allocates the socket file descriptor, which
+                // VpnService.protect() requires. A freshly constructed, unconnected Socket has no fd
+                // yet, so protecting it beforehand silently fails.
+                rawSocket.bind(new InetSocketAddress(0));
+                if (!vpnService.protect(rawSocket))
+                    throw new IOException("VpnService.protect() refused the relay TCP socket; the TLS connection would be routed through the VPN tunnel");
+                rawSocket.setTcpNoDelay(true);
+                rawSocket.connect(new InetSocketAddress(server.getHost(), server.getPort()),
+                        CONNECT_TIMEOUT_MILLIS);
+                final SSLSocket secureSocket = (SSLSocket) newInsecureSocketFactory().createSocket(
+                        rawSocket, server.getHost(), server.getPort(), true);
+                final String sniHostname = deriveSniHostname(server, tlsHostname);
+                boolean sniApplied = false;
+                if (sniHostname != null) {
+                    final SSLParameters parameters = secureSocket.getSSLParameters();
+                    try {
+                        parameters.setServerNames(Collections.singletonList(new SNIHostName(sniHostname)));
+                        secureSocket.setSSLParameters(parameters);
+                        sniApplied = true;
+                    } catch (final IllegalArgumentException ignored) {
+                        // Invalid hostname for SNI; proceed without SNI.
+                    }
+                }
+                secureSocket.startHandshake();
+                final SSLSession session = secureSocket.getSession();
+                Log.i(TAG, "TLS handshake complete with " + server + ": " + session.getProtocol()
+                        + ' ' + session.getCipherSuite() + " (SNI " + (sniApplied ? sniHostname : "<disabled>") + ')');
+                verifyPinnedPubkeys(secureSocket, pinnedPubkeys);
+                tlsSocket = secureSocket;
+                lastReconnectMs = now;
+                startTlsToUdpThread();
+            } catch (final Exception e) {
+                Log.e(TAG, "Failed to connect to TLS proxy " + server + ": " + e);
+                lastReconnectMs = now;
+                try {
+                    rawSocket.close();
+                } catch (final IOException ignored) {
+                }
+                tlsSocket = null;
+                if (e instanceof IOException)
+                    throw (IOException) e;
+                if (e instanceof GeneralSecurityException)
+                    throw new IOException(e);
+                throw new IOException(e);
+            }
+        } finally {
+            connecting.set(false);
+        }
+    }
+
+    private void startTlsToUdpThread() {
+        final Thread t = new Thread(this::relayTlsToUdp, "wireguard-proxy-tls-to-udp");
+        tlsToUdpThread = t;
+        t.start();
+    }
+
     private void relayUdpToTls() {
         final byte[] buffer = new byte[MAX_FRAME_SIZE];
         while (!closed.get()) {
@@ -219,11 +258,21 @@ public final class TlsProxyClient implements Closeable {
                 continue;
             }
             try {
+                ensureConnected();
+            } catch (final IOException e) {
+                Log.w(TAG, "TLS connect failed: " + e);
+                continue;
+            }
+            try {
                 writeFrame(packet.getData(), packet.getOffset(), packet.getLength());
             } catch (final IOException e) {
-                if (!closed.get())
-                    notifyFailure("TLS write failed: " + e);
-                break;
+                if (!closed.get()) {
+                    Log.w(TAG, "TLS write failed: " + e);
+                    closeTlsInternal();
+                } else {
+                    break;
+                }
+                continue;
             }
             Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
                     + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
@@ -234,17 +283,20 @@ public final class TlsProxyClient implements Closeable {
 
     private void relayTlsToUdp() {
         final byte[] header = new byte[2];
+        Socket current = tlsSocket;
+        if (current == null || current.isClosed())
+            return;
         try {
-            final DataInputStream input = new DataInputStream(tlsSocket.getInputStream());
-            while (!closed.get()) {
+            final DataInputStream input = new DataInputStream(current.getInputStream());
+            while (!closed.get() && current == tlsSocket && !current.isClosed()) {
                 if (!readFully(input, header, header.length)) {
                     if (!closed.get())
                         Log.w(TAG, "TLS proxy closed the connection (EOF at frame header)");
                     break;
                 }
-                final int length = (header[0] & 0xff) << 8 | header[1] & 0xff;
+                final int length = (header[0] & 0xff) << 8 | (header[1] & 0xff);
                 if (length == 0 || length > MAX_FRAME_SIZE) {
-                    notifyFailure("Received invalid datagram length " + length + " from proxy");
+                    Log.w(TAG, "Received invalid datagram length " + length + " from proxy; dropping TLS");
                     break;
                 }
                 final byte[] payload = new byte[length];
@@ -268,13 +320,16 @@ public final class TlsProxyClient implements Closeable {
             }
         } catch (final IOException e) {
             if (!closed.get())
-                notifyFailure("TLS read failed: " + e);
+                Log.w(TAG, "TLS read failed: " + e);
+        }
+        if (!closed.get() && current == tlsSocket) {
+            Log.i(TAG, "TLS connection lost; will reconnect on next UDP packet");
+            closeTlsInternal();
         }
         Log.i(TAG, "TLS -> UDP thread exited");
     }
 
-    private static boolean readFully(final InputStream input, final byte[] buffer, final int length)
-            throws IOException {
+    private static boolean readFully(final InputStream input, final byte[] buffer, final int length) throws IOException {
         int offset = 0;
         while (offset < length) {
             final int count = input.read(buffer, offset, length - offset);
@@ -291,7 +346,10 @@ public final class TlsProxyClient implements Closeable {
                     + " sha1=" + sha1Base64(data, offset, length));
             return;
         }
-        final OutputStream output = tlsSocket.getOutputStream();
+        final Socket s = tlsSocket;
+        if (s == null || s.isClosed())
+            throw new IOException("TLS not connected");
+        final OutputStream output = s.getOutputStream();
         output.write(length >>> 8 & 0xff);
         output.write(length & 0xff);
         output.write(data, offset, length);
