@@ -135,6 +135,17 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
                     peer.latestHandshakeLabel.visibility = View.VISIBLE
                     peer.latestHandshakeText.visibility = View.VISIBLE
                 }
+                // For proxied peers, show whether their traffic currently flows over direct UDP
+                // or the TLS proxy; the flag is null until a handshake is answered on either path.
+                val directUdp = peerStats?.directUdp
+                if (peer.item!!.isProxiedTunnel && directUdp != null) {
+                    peer.transportText.text = getString(if (directUdp) R.string.transport_udp else R.string.transport_tls)
+                    peer.transportLabel.visibility = View.VISIBLE
+                    peer.transportText.visibility = View.VISIBLE
+                } else {
+                    peer.transportLabel.visibility = View.GONE
+                    peer.transportText.visibility = View.GONE
+                }
             }
         } catch (e: Throwable) {
             for (i in 0 until binding.peersLayout.childCount) {
@@ -144,6 +155,8 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
                 peer.transferText.visibility = View.GONE
                 peer.latestHandshakeLabel.visibility = View.GONE
                 peer.latestHandshakeText.visibility = View.GONE
+                peer.transportLabel.visibility = View.GONE
+                peer.transportText.visibility = View.GONE
             }
         }
     }

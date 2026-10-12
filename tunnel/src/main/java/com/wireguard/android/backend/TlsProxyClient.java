@@ -21,6 +21,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -49,40 +50,72 @@ public final class TlsProxyClient implements Closeable {
     private static final String TAG = "WireGuard/TlsProxy";
     private static final int MAX_FRAME_SIZE = 2048;
     private static final int CONNECT_TIMEOUT_MILLIS = 10000;
+    private static final byte WG_TYPE_HANDSHAKE_INITIATION = 1;
     private final VpnService vpnService;
     private final InetEndpoint server;
     @Nullable private final String tlsHostname;
     @Nullable private final String pinnedPubkeys;
+    // Null when "Try UDP first" is disabled; otherwise the peer's resolved direct endpoint.
+    @Nullable private final InetSocketAddress directAddress;
 
     private final DatagramSocket udpSocket;
     private volatile Socket tlsSocket;
     private volatile Thread tlsToUdpThread;
+    // The TLS connection currently being established; closed to abort it when UDP wins the race.
+    @Nullable private volatile Socket connectingSocket;
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final AtomicBoolean connecting = new AtomicBoolean();
     private final Object peerLock = new Object();
     @Nullable private InetSocketAddress peer;
     @Nullable private Runnable failureCallback;
+
+    /** Which path most recently answered a handshake; {@code NONE} until the first response. */
+    public enum ActivePath { NONE, UDP, TLS }
+
+    private volatile ActivePath activePath = ActivePath.NONE;
+    // True from the moment a handshake goes out over both paths until the first response arrives.
+    private final AtomicBoolean raceOpen = new AtomicBoolean();
+
+    @Nullable private DatagramSocket directSocket;
 
     /**
      * Creates a new wireguard-proxy client: binds the local UDP relay. The TLS connection to
      * the proxy server is established lazily on the first WireGuard UDP packet and will be
      * reconnected on demand if the transport fails.
+     * <p>
+     * When {@code directEndpoint} is non-null, "Try UDP first" is enabled for this peer: every
+     * handshake is sent both directly to the peer (which never blocks) and through the proxy, and
+     * the first path to answer wins. If direct UDP answers before TLS, the TLS connection is
+     * disconnected and packets flow directly over UDP; the race is re-run on each new handshake,
+     * so a blocked direct path falls back to TLS and a recovered one is picked up again.
      *
-     * @param vpnService    the active {@link VpnService}, used to protect the sockets
-     * @param server        the resolved {@code host:port} of the TLS proxy server
-     * @param tlsHostname   the TLS SNI hostname, or {@code null} to derive it from the server
-     * @param pinnedPubkeys a semicolon-separated list of {@code sha256//...} pinned server public
-     *                      keys, or {@code null} to accept any server certificate
+     * @param vpnService      the active {@link VpnService}, used to protect the sockets
+     * @param server          the resolved {@code host:port} of the TLS proxy server
+     * @param tlsHostname     the TLS SNI hostname, or {@code null} to derive it from the server
+     * @param pinnedPubkeys   a semicolon-separated list of {@code sha256//...} pinned server
+     *                        public keys, or {@code null} to accept any server certificate
+     * @param directEndpoint  the peer's resolved endpoint for direct UDP sends, or {@code null}
+     *                        to always use the TLS proxy
      * @throws IOException              if the UDP relay socket cannot be bound or protected
      */
     public TlsProxyClient(final VpnService vpnService, final InetEndpoint server,
-                          @Nullable final String tlsHostname, @Nullable final String pinnedPubkeys) throws IOException {
+                          @Nullable final String tlsHostname, @Nullable final String pinnedPubkeys,
+                          @Nullable final InetEndpoint directEndpoint) throws IOException {
         this.vpnService = vpnService;
         this.server = server;
         this.tlsHostname = tlsHostname;
         this.pinnedPubkeys = pinnedPubkeys;
         this.tlsSocket = null;
         this.tlsToUdpThread = null;
+        if (directEndpoint == null) {
+            directAddress = null;
+        } else {
+            try {
+                directAddress = new InetSocketAddress(InetAddresses.parse(directEndpoint.getHost()),
+                        directEndpoint.getPort());
+            } catch (final ParseException e) {
+                throw new IOException("Cannot parse direct endpoint " + directEndpoint, e);
+            }
+        }
 
         // Bind to the IPv4 loopback explicitly: Android's InetAddress.getLoopbackAddress() returns
         // the IPv6 ::1, but the relay endpoint handed to WireGuard is the IPv4 127.0.0.1, and an
@@ -96,6 +129,11 @@ public final class TlsProxyClient implements Closeable {
 
         new Thread(this::relayUdpToTls, "wireguard-proxy-udp-to-tls").start();
         Log.i(TAG, "UDP->TLS relay thread started; TLS will connect on first WireGuard packet");
+        if (directAddress != null) {
+            new Thread(this::relayDirectToWg, "wireguard-proxy-direct-to-wg").start();
+            Log.i(TAG, "Try UDP first: handshakes are also sent directly to " + directAddress
+                    + "; the first path to answer wins");
+        }
     }
 
     @Override
@@ -104,15 +142,24 @@ public final class TlsProxyClient implements Closeable {
             return;
         Log.i(TAG, "Closing relay");
         closeTlsInternal();
+        closeDirectSocket();
         udpSocket.close();
     }
 
     private void closeTlsInternal() {
         final Socket s = tlsSocket;
         tlsSocket = null;
+        final Socket c = connectingSocket;
+        connectingSocket = null;
         if (s != null) {
             try {
                 s.close();
+            } catch (final IOException ignored) {
+            }
+        }
+        if (c != null && c != s) {
+            try {
+                c.close();
             } catch (final IOException ignored) {
             }
         }
@@ -143,6 +190,26 @@ public final class TlsProxyClient implements Closeable {
     }
 
     /**
+     * Returns whether "Try UDP first" is enabled for this peer, i.e. handshakes are raced over
+     * both the direct UDP path and the TLS proxy.
+     *
+     * @return {@code true} if a direct endpoint was supplied and the race is active
+     */
+    public boolean hasDirectPath() {
+        return directAddress != null;
+    }
+
+    /**
+     * Returns which path most recently answered a handshake race; {@link ActivePath#NONE} until
+     * the first response arrives. Only meaningful when {@link #hasDirectPath()} is {@code true}.
+     *
+     * @return the path that most recently won a handshake race
+     */
+    public ActivePath getActivePath() {
+        return activePath;
+    }
+
+    /**
      * Registers a callback to run when the connection to the proxy server fails or the relay
      * otherwise stops unexpectedly. The callback should be run on the main thread.
      *
@@ -158,57 +225,64 @@ public final class TlsProxyClient implements Closeable {
         final Socket existing = tlsSocket;
         if (existing != null && !existing.isClosed())
             return;
-        connecting.set(true);
+        Log.i(TAG, "Connecting to TLS proxy " + server
+                + (tlsHostname != null && !tlsHostname.trim().isEmpty() ? " (SNI " + tlsHostname.trim() + ')' : ""));
+        final Socket rawSocket = new Socket();
         try {
-            Log.i(TAG, "Connecting to TLS proxy " + server
-                    + (tlsHostname != null && !tlsHostname.trim().isEmpty() ? " (SNI " + tlsHostname.trim() + ')' : ""));
-            final Socket rawSocket = new Socket();
-            try {
-                // Bind to any address first: this allocates the socket file descriptor, which
-                // VpnService.protect() requires. A freshly constructed, unconnected Socket has no fd
-                // yet, so protecting it beforehand silently fails.
-                rawSocket.bind(new InetSocketAddress(0));
-                if (!vpnService.protect(rawSocket))
-                    throw new IOException("VpnService.protect() refused the relay TCP socket; the TLS connection would be routed through the VPN tunnel");
-                rawSocket.setTcpNoDelay(true);
-                rawSocket.connect(new InetSocketAddress(server.getHost(), server.getPort()),
-                        CONNECT_TIMEOUT_MILLIS);
-                final SSLSocket secureSocket = (SSLSocket) newInsecureSocketFactory().createSocket(
-                        rawSocket, server.getHost(), server.getPort(), true);
-                final String sniHostname = deriveSniHostname(server, tlsHostname);
-                boolean sniApplied = false;
-                if (sniHostname != null) {
-                    final SSLParameters parameters = secureSocket.getSSLParameters();
-                    try {
-                        parameters.setServerNames(Collections.singletonList(new SNIHostName(sniHostname)));
-                        secureSocket.setSSLParameters(parameters);
-                        sniApplied = true;
-                    } catch (final IllegalArgumentException ignored) {
-                        // Invalid hostname for SNI; proceed without SNI.
-                    }
-                }
-                secureSocket.startHandshake();
-                final SSLSession session = secureSocket.getSession();
-                Log.i(TAG, "TLS handshake complete with " + server + ": " + session.getProtocol()
-                        + ' ' + session.getCipherSuite() + " (SNI " + (sniApplied ? sniHostname : "<disabled>") + ')');
-                verifyPinnedPubkeys(secureSocket, pinnedPubkeys);
-                tlsSocket = secureSocket;
-                startTlsToUdpThread();
-            } catch (final Exception e) {
-                Log.e(TAG, "Failed to connect to TLS proxy " + server + ": " + e);
+            // Bind to any address first: this allocates the socket file descriptor, which
+            // VpnService.protect() requires. A freshly constructed, unconnected Socket has no fd
+            // yet, so protecting it beforehand silently fails.
+            rawSocket.bind(new InetSocketAddress(0));
+            if (!vpnService.protect(rawSocket))
+                throw new IOException("VpnService.protect() refused the relay TCP socket; the TLS connection would be routed through the VPN tunnel");
+            rawSocket.setTcpNoDelay(true);
+            // Track the in-flight socket so a direct UDP response winning a handshake race can
+            // abort this connection by closing it.
+            connectingSocket = rawSocket;
+            rawSocket.connect(new InetSocketAddress(server.getHost(), server.getPort()),
+                    CONNECT_TIMEOUT_MILLIS);
+            final SSLSocket secureSocket = (SSLSocket) newInsecureSocketFactory().createSocket(
+                    rawSocket, server.getHost(), server.getPort(), true);
+            final String sniHostname = deriveSniHostname(server, tlsHostname);
+            boolean sniApplied = false;
+            if (sniHostname != null) {
+                final SSLParameters parameters = secureSocket.getSSLParameters();
                 try {
-                    rawSocket.close();
-                } catch (final IOException ignored) {
+                    parameters.setServerNames(Collections.singletonList(new SNIHostName(sniHostname)));
+                    secureSocket.setSSLParameters(parameters);
+                    sniApplied = true;
+                } catch (final IllegalArgumentException ignored) {
+                    // Invalid hostname for SNI; proceed without SNI.
                 }
-                tlsSocket = null;
-                if (e instanceof IOException)
-                    throw (IOException) e;
-                if (e instanceof GeneralSecurityException)
-                    throw new IOException(e);
-                throw new IOException(e);
             }
-        } finally {
-            connecting.set(false);
+            connectingSocket = secureSocket;
+            secureSocket.startHandshake();
+            final SSLSession session = secureSocket.getSession();
+            Log.i(TAG, "TLS handshake complete with " + server + ": " + session.getProtocol()
+                    + ' ' + session.getCipherSuite() + " (SNI " + (sniApplied ? sniHostname : "<disabled>") + ')');
+            verifyPinnedPubkeys(secureSocket, pinnedPubkeys);
+            connectingSocket = null;
+            // A direct UDP response may have won a handshake race and closed this socket while
+            // the connection was in flight; discard the TLS connection in that case.
+            if (secureSocket.isClosed()) {
+                Log.i(TAG, "Discarding TLS connection to " + server + "; direct UDP answered first");
+                return;
+            }
+            tlsSocket = secureSocket;
+            startTlsToUdpThread();
+        } catch (final Exception e) {
+            Log.e(TAG, "Failed to connect to TLS proxy " + server + ": " + e);
+            connectingSocket = null;
+            try {
+                rawSocket.close();
+            } catch (final IOException ignored) {
+            }
+            tlsSocket = null;
+            if (e instanceof IOException)
+                throw (IOException) e;
+            if (e instanceof GeneralSecurityException)
+                throw new IOException(e);
+            throw new IOException(e);
         }
     }
 
@@ -246,26 +320,14 @@ public final class TlsProxyClient implements Closeable {
                 Log.d(TAG, "Dropping UDP datagram from non-locked source " + packet.getSocketAddress());
                 continue;
             }
-            try {
-                ensureConnected();
-            } catch (final IOException e) {
-                Log.w(TAG, "TLS connect failed: " + e);
-                continue;
+            if (directAddress != null) {
+                routeOutgoing(packet.getData(), packet.getOffset(), packet.getLength());
+            } else {
+                sendOverTls(packet.getData(), packet.getOffset(), packet.getLength());
+                Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
+                        + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
+                        + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
             }
-            try {
-                writeFrame(packet.getData(), packet.getOffset(), packet.getLength());
-            } catch (final IOException e) {
-                if (!closed.get()) {
-                    Log.w(TAG, "TLS write failed: " + e);
-                    closeTlsInternal();
-                } else {
-                    break;
-                }
-                continue;
-            }
-            Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
-                    + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
-                    + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
         }
         Log.i(TAG, "UDP -> TLS thread exited");
     }
@@ -294,18 +356,14 @@ public final class TlsProxyClient implements Closeable {
                         Log.w(TAG, "TLS proxy closed the connection mid-frame");
                     break;
                 }
-                final InetSocketAddress target;
-                synchronized (peerLock) {
-                    target = peer;
-                }
-                if (target == null) {
+                if (!forwardToWg(payload, 0, payload.length)) {
                     Log.d(TAG, "Dropping " + length + " B from proxy: no WireGuard peer locked yet"
                             + " sha1=" + sha1Base64(payload, 0, payload.length));
                     continue;
                 }
-                udpSocket.send(new DatagramPacket(payload, payload.length, target));
-                Log.d(TAG, "TLS -> UDP: " + length + " B to " + target
-                        + " (" + wgMessageType(payload, 0) + ") sha1=" + sha1Base64(payload, 0, length));
+                onTlsResponse();
+                Log.d(TAG, "TLS -> WireGuard: " + length + " B ("
+                        + wgMessageType(payload, 0) + ") sha1=" + sha1Base64(payload, 0, length));
             }
         } catch (final IOException e) {
             if (!closed.get())
@@ -316,6 +374,186 @@ public final class TlsProxyClient implements Closeable {
             closeTlsInternal();
         }
         Log.i(TAG, "TLS -> UDP thread exited");
+    }
+
+    /**
+     * Routes an outgoing datagram when "Try UDP first" is enabled: the datagram is always sent
+     * directly to the peer first, since that send never blocks, and handshakes are additionally
+     * sent through the TLS proxy. The first path to answer a handshake wins the race; until the
+     * next handshake, packets follow whichever path won.
+     */
+    private void routeOutgoing(final byte[] data, final int offset, final int length) {
+        final boolean isInitiation = length > 0 && data[offset] == WG_TYPE_HANDSHAKE_INITIATION;
+        if (isInitiation)
+            raceOpen.set(true);
+        final Socket tls = tlsSocket;
+        // Direct UDP leg first: it does not block, so nothing queues behind a TLS setup. While
+        // TLS is the winning path, data packets skip the direct send; if the TLS connection died,
+        // they go direct too and reconnect TLS below.
+        if (isInitiation || activePath != ActivePath.TLS || tls == null)
+            sendDirect(data, offset, length);
+        if (tls != null) {
+            try {
+                writeFrame(data, offset, length);
+                Log.d(TAG, "WireGuard -> TLS: " + length + " B to " + server
+                        + " (" + wgMessageType(data, offset) + ") sha1=" + sha1Base64(data, offset, length));
+            } catch (final IOException e) {
+                if (!closed.get()) {
+                    Log.w(TAG, "TLS write failed: " + e);
+                    closeTlsInternal();
+                }
+            }
+        } else if (isInitiation || activePath == ActivePath.TLS) {
+            // Handshakes always race over TLS as well. When TLS is the winning path, data
+            // packets reconnect it too; the connect blocks the relay loop, which is fine, as
+            // WireGuard packets simply queue in the relay socket in the meantime.
+            sendOverTls(data, offset, length);
+        }
+    }
+
+    /** Sends a datagram over TLS, connecting first if needed; failures are logged and dropped. */
+    private void sendOverTls(final byte[] data, final int offset, final int length) {
+        try {
+            ensureConnected();
+        } catch (final IOException e) {
+            if (!closed.get())
+                Log.w(TAG, "TLS connect failed: " + e);
+            return;
+        }
+        try {
+            writeFrame(data, offset, length);
+        } catch (final IOException e) {
+            if (!closed.get()) {
+                Log.w(TAG, "TLS write failed: " + e);
+                closeTlsInternal();
+            }
+        }
+    }
+
+    /** Sends a datagram to the peer's direct endpoint; failures are logged and the packet dropped. */
+    private void sendDirect(final byte[] data, final int offset, final int length) {
+        final DatagramSocket socket;
+        try {
+            socket = ensureDirectSocket();
+        } catch (final IOException e) {
+            Log.w(TAG, "Cannot send directly to " + directAddress + ": " + e);
+            return;
+        }
+        try {
+            socket.send(new DatagramPacket(data, offset, length, directAddress));
+            Log.d(TAG, "WireGuard -> UDP (direct): " + length + " B to " + directAddress
+                    + " (" + wgMessageType(data, offset) + ") sha1=" + sha1Base64(data, offset, length));
+        } catch (final IOException e) {
+            // Transient failures (no network at the moment, an ICMP unreachable reported back)
+            // only cost this packet: WireGuard retransmits, and the same socket keeps working
+            // once a network is available again, since nothing is pinned to a dead interface.
+            Log.w(TAG, "Direct UDP send to " + directAddress + " failed; dropping: " + e);
+        }
+    }
+
+    /**
+     * Returns the direct-UDP socket, creating it on first use. In practice this means "created
+     * once at tunnel up": the direct reader thread calls this immediately and then just blocks
+     * in receive, and the same socket then lives until the relay closes. It is bound to the
+     * wildcard address and only marked to bypass the VPN — never to a particular network — so
+     * the kernel re-resolves its route on each send and it keeps working across network
+     * changes, which is the same reason WireGuard's own UDP socket is created once, protected
+     * once, and never recreated.
+     */
+    private synchronized DatagramSocket ensureDirectSocket() throws IOException {
+        if (closed.get())
+            throw new IOException("relay closed");
+        if (directSocket != null)
+            return directSocket;
+        final DatagramSocket socket = new DatagramSocket(null);
+        // Bind to the wildcard address of the endpoint's address family, mirroring the explicit
+        // family of the relay socket so the source address can never drift between families.
+        final byte[] wildcard = directAddress.getAddress() instanceof Inet4Address ? new byte[4] : new byte[16];
+        socket.bind(new InetSocketAddress(InetAddress.getByAddress(wildcard), 0));
+        if (!vpnService.protect(socket))
+            Log.w(TAG, "VpnService.protect() refused the direct UDP socket; its traffic may be routed through the VPN tunnel");
+        socket.connect(directAddress);
+        directSocket = socket;
+        Log.i(TAG, "Direct UDP socket connected to " + directAddress);
+        return socket;
+    }
+
+    private synchronized void closeDirectSocket() {
+        // Shutdown path only (from close()); the socket is never torn down on transient errors.
+        final DatagramSocket socket = directSocket;
+        directSocket = null;
+        if (socket != null)
+            socket.close();
+    }
+
+    /** Relays datagrams received directly from the peer back to WireGuard and races the paths. */
+    private void relayDirectToWg() {
+        final byte[] buffer = new byte[MAX_FRAME_SIZE];
+        while (!closed.get()) {
+            final DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+            try {
+                ensureDirectSocket().receive(packet);
+            } catch (final IOException e) {
+                if (closed.get())
+                    break;
+                // The only expected failure is a transient one (e.g. an ICMP unreachable
+                // reported by the kernel); it is consumed here and the loop carries on with
+                // the same socket, which blocks again unless the relay is shutting down.
+                Log.w(TAG, "Direct UDP receive failed: " + e);
+                continue;
+            }
+            if (!forwardToWg(packet.getData(), packet.getOffset(), packet.getLength())) {
+                Log.d(TAG, "Dropping " + packet.getLength() + " B from " + directAddress
+                        + ": no WireGuard peer locked yet sha1="
+                        + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+                continue;
+            }
+            onUdpResponse();
+            Log.d(TAG, "UDP (direct) -> WireGuard: " + packet.getLength() + " B ("
+                    + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
+                    + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+        }
+        Log.i(TAG, "Direct UDP -> WireGuard thread exited");
+    }
+
+    /**
+     * Records that a handshake response arrived over direct UDP: the direct path wins the race,
+     * so the TLS connection — including any connection still being established — is disconnected
+     * and packets flow directly over UDP until the next handshake is raced again.
+     */
+    private void onUdpResponse() {
+        if (!raceOpen.compareAndSet(true, false))
+            return;
+        activePath = ActivePath.UDP;
+        Log.i(TAG, "Direct UDP answered the handshake first; disconnecting TLS and using UDP until the next handshake");
+        closeTlsInternal();
+    }
+
+    /**
+     * Records that a handshake response arrived over TLS: the proxy wins the race, and no new
+     * UDP attempt is made until the next handshake is raced over both paths.
+     */
+    private void onTlsResponse() {
+        if (!raceOpen.compareAndSet(true, false))
+            return;
+        activePath = ActivePath.TLS;
+        Log.i(TAG, "TLS answered the handshake first; using the proxy until the next handshake is raced over both paths");
+    }
+
+    /** Forwards a datagram to WireGuard; returns false when no peer source is locked yet. */
+    private boolean forwardToWg(final byte[] data, final int offset, final int length) {
+        final InetSocketAddress target;
+        synchronized (peerLock) {
+            target = peer;
+        }
+        if (target == null)
+            return false;
+        try {
+            udpSocket.send(new DatagramPacket(data, offset, length, target));
+        } catch (final IOException e) {
+            Log.w(TAG, "Failed to forward datagram to WireGuard at " + target + ": " + e);
+        }
+        return true;
     }
 
     private static boolean readFully(final InputStream input, final byte[] buffer, final int length) throws IOException {

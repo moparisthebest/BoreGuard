@@ -192,6 +192,10 @@
     <string name="proxy_server">TLS proxy server</string>
     <string name="proxy_server_hint">proxy.example.com:443</string>
     <string name="proxy_tls_hostname">TLS hostname</string>
+    <string name="try_udp_first">Try UDP first</string>
+    <string name="transport">Transport</string>
+    <string name="transport_udp">UDP (direct)</string>
+    <string name="transport_tls">TLS proxy</string>
     <string name="public_key">Public key</string>
     <string name="qr_code_hint">Tip: generate with `qrencode -t ansiutf8 &lt; tunnel.conf`.</string>
     <string name="quick_settings_tile_add_title">Add tile to quick settings panel</string>

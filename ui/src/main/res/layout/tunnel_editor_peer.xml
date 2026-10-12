@@ -246,10 +246,26 @@
                     android:imeOptions="actionDone"
                     android:inputType="textNoSuggestions|textVisiblePassword"
                     android:nextFocusUp="@id/proxy_tls_hostname_text"
-                    android:nextFocusDown="@id/allowed_ips_text"
-                    android:nextFocusForward="@id/allowed_ips_text"
+                    android:nextFocusDown="@id/try_udp_first_checkbox"
+                    android:nextFocusForward="@id/try_udp_first_checkbox"
                     android:text="@={item.proxyPinnedPubkey}" />
             </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.checkbox.MaterialCheckBox
+                android:id="@+id/try_udp_first_checkbox"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:checked="@={item.tryUdpFirst}"
+                android:nextFocusUp="@id/proxy_pinned_pubkey_text"
+                android:nextFocusDown="@id/allowed_ips_text"
+                android:nextFocusForward="@id/allowed_ips_text"
+                android:text="@string/try_udp_first"
+                android:textAppearance="?attr/textAppearanceBodyLarge"
+                android:visibility="@{item.proxiedTunnel ? View.VISIBLE : View.GONE}"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/proxy_pinned_pubkey_layout" />
 
             <com.google.android.material.textfield.TextInputLayout
                 android:id="@+id/allowed_ips_label_layout"
@@ -259,7 +275,7 @@
                 android:hint="@string/allowed_ips"
                 app:layout_constraintEnd_toEndOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toBottomOf="@id/proxy_pinned_pubkey_layout">
+                app:layout_constraintTop_toBottomOf="@id/try_udp_first_checkbox">
 
                 <com.google.android.material.textfield.TextInputEditText
                     android:id="@+id/allowed_ips_text"
@@ -268,7 +284,7 @@
                     android:layout_alignParentStart="true"
                     android:imeOptions="actionDone"
                     android:inputType="textNoSuggestions|textVisiblePassword"
-                    android:nextFocusUp="@id/proxy_pinned_pubkey_text"
+                    android:nextFocusUp="@id/try_udp_first_checkbox"
                     android:nextFocusDown="@id/selected_checkbox"
                     android:nextFocusForward="@id/selected_checkbox"
                     android:text="@={item.allowedIps}" />

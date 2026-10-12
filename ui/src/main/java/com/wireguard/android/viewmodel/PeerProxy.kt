@@ -83,6 +83,13 @@ class PeerProxy : BaseObservable, Parcelable {
         }
 
     @get:Bindable
+    var tryUdpFirst: Boolean = true
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.tryUdpFirst)
+        }
+
+    @get:Bindable
     var publicKey: String = ""
         set(value) {
             field = value
@@ -106,6 +113,7 @@ class PeerProxy : BaseObservable, Parcelable {
         proxyServer = parcel.readString() ?: ""
         proxyTlsHostname = parcel.readString() ?: ""
         proxyPinnedPubkey = parcel.readString() ?: ""
+        tryUdpFirst = parcel.readByte() != 0.toByte()
         publicKey = parcel.readString() ?: ""
     }
 
@@ -118,6 +126,7 @@ class PeerProxy : BaseObservable, Parcelable {
         proxyServer = other.proxyServer.map { it.toString() }.orElse("")
         proxyTlsHostname = other.proxyTlsHostname.orElse("")
         proxyPinnedPubkey = other.proxyPinnedPubkey.orElse("")
+        tryUdpFirst = other.isTryUdpFirst
         publicKey = other.publicKey.toBase64()
     }
 
@@ -205,6 +214,7 @@ class PeerProxy : BaseObservable, Parcelable {
         if (proxyServer.isNotEmpty()) builder.parseProxyServer(proxyServer)
         if (proxyTlsHostname.isNotEmpty()) builder.setProxyTlsHostname(proxyTlsHostname)
         if (proxyPinnedPubkey.isNotEmpty()) builder.setProxyPinnedPubkey(proxyPinnedPubkey)
+        builder.setTryUdpFirst(tryUdpFirst)
         return builder.build()
     }
 
@@ -249,6 +259,7 @@ class PeerProxy : BaseObservable, Parcelable {
         dest.writeString(proxyServer)
         dest.writeString(proxyTlsHostname)
         dest.writeString(proxyPinnedPubkey)
+        dest.writeByte(if (tryUdpFirst) 1 else 0)
         dest.writeString(publicKey)
     }
 

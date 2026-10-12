@@ -54,7 +54,7 @@ public final class GoBackend implements Backend {
     @Nullable private Config currentConfig;
     @Nullable private Tunnel currentTunnel;
     private int currentTunnelHandle = -1;
-    private final List<TlsProxyClient> proxyClients = new ArrayList<>();
+    private final Map<Key, TlsProxyClient> proxyClients = new HashMap<>();
 
     /**
      * Public constructor for GoBackend.
@@ -180,6 +180,16 @@ public final class GoBackend implements Backend {
         }
         if (key != null)
             stats.add(key, rx, tx, latestHandshakeMSec);
+        // Record the live transport state of proxied peers: whether their traffic currently
+        // flows over direct UDP or the TLS proxy. Peers with no response yet on either path
+        // keep no transport flag at all.
+        for (final Map.Entry<Key, TlsProxyClient> entry : proxyClients.entrySet()) {
+            final TlsProxyClient.ActivePath path = entry.getValue().getActivePath();
+            if (path == TlsProxyClient.ActivePath.UDP)
+                stats.setDirectUdp(entry.getKey(), true);
+            else if (path == TlsProxyClient.ActivePath.TLS)
+                stats.setDirectUdp(entry.getKey(), false);
+        }
         return stats;
     }
 
@@ -283,14 +293,24 @@ public final class GoBackend implements Backend {
             for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
                 // Pre-resolve the host of everything the tunnel will contact, so it is cached when
                 // building the userspace string and connecting: the proxy server for proxied peers,
-                // and the peer endpoint for the rest. Identical hostnames are looked up only once.
+                // plus their peer endpoints too when "Try UDP first" is enabled, and the peer
+                // endpoint for the rest. Identical hostnames are looked up only once.
                 final List<InetEndpoint> endpoints = new ArrayList<>();
                 for (final Peer peer : config.getPeers()) {
-                    final InetEndpoint host = peer.isProxiedTunnel()
-                            ? peer.getProxyServer().orElse(null)
-                            : peer.getEndpoint().orElse(null);
-                    if (host != null)
-                        endpoints.add(host);
+                    if (peer.isProxiedTunnel()) {
+                        final InetEndpoint proxy = peer.getProxyServer().orElse(null);
+                        if (proxy != null)
+                            endpoints.add(proxy);
+                        if (peer.isTryUdpFirst()) {
+                            final InetEndpoint endpoint = peer.getEndpoint().orElse(null);
+                            if (endpoint != null)
+                                endpoints.add(endpoint);
+                        }
+                    } else {
+                        final InetEndpoint endpoint = peer.getEndpoint().orElse(null);
+                        if (endpoint != null)
+                            endpoints.add(endpoint);
+                    }
                 }
                 final Set<String> unresolved = InetEndpoint.resolveDistinctHosts(endpoints);
                 if (unresolved.isEmpty())
@@ -375,11 +395,21 @@ public final class GoBackend implements Backend {
                         if (!peer.isProxiedTunnel())
                             continue;
                         final InetEndpoint proxy = peer.getProxyServer().get().getResolved().get();
+                        // When "Try UDP first" is enabled, handshakes are also sent directly to
+                        // the peer's (pre-resolved) endpoint, with the first path to answer a
+                        // handshake winning; without a resolvable endpoint the race is skipped.
+                        final InetEndpoint directEndpoint = peer.isTryUdpFirst()
+                                ? peer.getEndpoint().flatMap(InetEndpoint::getResolved).orElse(null)
+                                : null;
+                        if (peer.isTryUdpFirst() && directEndpoint == null)
+                            Log.w(TAG, "Peer " + peer.getPublicKey().toBase64()
+                                    + " has no resolvable endpoint; not trying UDP first");
                         final TlsProxyClient client;
                         try {
                             client = new TlsProxyClient(service, proxy,
                                     peer.getProxyTlsHostname().orElse(null),
-                                    peer.getProxyPinnedPubkey().orElse(null));
+                                    peer.getProxyPinnedPubkey().orElse(null),
+                                    directEndpoint);
                         } catch (final Exception e) {
                             throw new BackendException(Reason.TLS_PROXY_ERROR,
                                     e.getMessage() != null ? e.getMessage() : e.toString());
@@ -395,7 +425,7 @@ public final class GoBackend implements Backend {
                                 }
                             }
                         }));
-                        proxyClients.add(client);
+                        proxyClients.put(peer.getPublicKey(), client);
                         final InetEndpoint relayEndpoint;
                         try {
                             relayEndpoint = client.getRelayEndpoint();
@@ -444,7 +474,7 @@ public final class GoBackend implements Backend {
     }
 
     private void closeProxyClients() {
-        for (final TlsProxyClient client : proxyClients)
+        for (final TlsProxyClient client : proxyClients.values())
             client.close();
         proxyClients.clear();
     }

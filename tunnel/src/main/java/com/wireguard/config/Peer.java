@@ -36,6 +36,7 @@ public final class Peer {
     private final Optional<Key> preSharedKey;
     private final Key publicKey;
     private final boolean proxiedTunnel;
+    private final boolean tryUdpFirst;
     private final Optional<InetEndpoint> proxyServer;
     private final Optional<String> proxyTlsHostname;
     private final Optional<String> proxyPinnedPubkey;
@@ -48,6 +49,7 @@ public final class Peer {
         preSharedKey = builder.preSharedKey;
         publicKey = Objects.requireNonNull(builder.publicKey, "Peers must have a public key");
         proxiedTunnel = builder.proxiedTunnel;
+        tryUdpFirst = builder.tryUdpFirst;
         proxyServer = builder.proxyServer;
         proxyTlsHostname = builder.proxyTlsHostname;
         proxyPinnedPubkey = builder.proxyPinnedPubkey;
@@ -95,6 +97,9 @@ public final class Peer {
                 case "proxypinnedpubkey":
                     builder.setProxyPinnedPubkey(attribute.getValue());
                     break;
+                case "tryudpfirst":
+                    builder.parseTryUdpFirst(attribute.getValue());
+                    break;
                 default:
                     throw new BadConfigException(Section.PEER, Location.TOP_LEVEL,
                             Reason.UNKNOWN_ATTRIBUTE, attribute.getKey());
@@ -114,6 +119,7 @@ public final class Peer {
                 && preSharedKey.equals(other.preSharedKey)
                 && publicKey.equals(other.publicKey)
                 && proxiedTunnel == other.proxiedTunnel
+                && tryUdpFirst == other.tryUdpFirst
                 && proxyServer.equals(other.proxyServer)
                 && proxyTlsHostname.equals(other.proxyTlsHostname)
                 && proxyPinnedPubkey.equals(other.proxyPinnedPubkey);
@@ -196,6 +202,19 @@ public final class Peer {
     }
 
     /**
+     * Returns whether a proxied peer should also have its handshakes sent out over direct UDP,
+     * with the first path to answer a handshake winning: if direct UDP responds before the TLS
+     * proxy, the proxy is disconnected and packets flow directly over UDP until the next
+     * handshake is raced over both paths again. Has no effect when {@link #isProxiedTunnel()} is
+     * {@code false}.
+     *
+     * @return {@code true} (the default) if UDP should be preferred where possible
+     */
+    public boolean isTryUdpFirst() {
+        return tryUdpFirst;
+    }
+
+    /**
      * Returns the semicolon-separated list of {@code sha256//...} pinned public keys. If present
      * and non-empty, the proxy server's certificate public key must match one of them; otherwise
      * any certificate is accepted.
@@ -215,6 +234,7 @@ public final class Peer {
         hash = 31 * hash + preSharedKey.hashCode();
         hash = 31 * hash + publicKey.hashCode();
         hash = 31 * hash + (proxiedTunnel ? 1231 : 1237);
+        hash = 31 * hash + (tryUdpFirst ? 1231 : 1237);
         hash = 31 * hash + proxyServer.hashCode();
         hash = 31 * hash + proxyTlsHostname.hashCode();
         hash = 31 * hash + proxyPinnedPubkey.hashCode();
@@ -254,6 +274,8 @@ public final class Peer {
         proxyServer.ifPresent(ep -> sb.append("ProxyServer = ").append(ep).append('\n'));
         proxyTlsHostname.ifPresent(h -> sb.append("ProxyTlsHostname = ").append(h).append('\n'));
         proxyPinnedPubkey.ifPresent(p -> sb.append("ProxyPinnedPubkey = ").append(p).append('\n'));
+        if (!tryUdpFirst)
+            sb.append("TryUdpFirst = false\n");
         sb.append("PublicKey = ").append(publicKey.toBase64()).append('\n');
         return sb.toString();
     }
@@ -307,6 +329,8 @@ public final class Peer {
         private Optional<Key> preSharedKey = Optional.empty();
         // No default; must be provided before building.
         @Nullable private Key publicKey;
+        // Defaults to enabled.
+        private boolean tryUdpFirst = true;
         // Defaults to not enabled.
         private boolean proxiedTunnel = false;
         // Defaults to not present.
@@ -411,6 +435,20 @@ public final class Peer {
         public Builder setProxyPinnedPubkey(final String pinnedPubkey) {
             proxyPinnedPubkey = pinnedPubkey.isEmpty() ? Optional.empty() : Optional.of(pinnedPubkey);
             return this;
+        }
+
+        public Builder setTryUdpFirst(final boolean tryUdpFirst) {
+            this.tryUdpFirst = tryUdpFirst;
+            return this;
+        }
+
+        public Builder parseTryUdpFirst(final String tryUdpFirst) throws BadConfigException {
+            if ("true".equalsIgnoreCase(tryUdpFirst))
+                return setTryUdpFirst(true);
+            if ("false".equalsIgnoreCase(tryUdpFirst))
+                return setTryUdpFirst(false);
+            throw new BadConfigException(Section.PEER, Location.TRY_UDP_FIRST,
+                    Reason.INVALID_VALUE, tryUdpFirst);
         }
 
         public Builder setEndpoint(final InetEndpoint endpoint) {

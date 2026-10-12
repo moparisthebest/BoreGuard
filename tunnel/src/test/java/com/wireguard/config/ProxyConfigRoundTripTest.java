@@ -17,6 +17,7 @@ import java.util.Set;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class ProxyConfigRoundTripTest {
 
@@ -92,6 +93,52 @@ public class ProxyConfigRoundTripTest {
                 text.contains("endpoint=127.0.0.1:4321"));
         assertTrue("unproxied peer must keep its own endpoint",
                 text.contains("endpoint=192.0.2.1:51820"));
+    }
+
+    /**
+     * "Try UDP first" defaults to enabled, is not serialized when enabled, and round trips when
+     * disabled. Its value also survives when the TLS proxy itself is switched off.
+     */
+    @Test
+    public void try_udp_first_defaults_on_and_round_trips_when_disabled() throws Exception {
+        final Peer defaultPeer = new Peer.Builder()
+                .parsePublicKey(new KeyPair().getPublicKey().toBase64())
+                .build();
+        assertTrue("tryUdpFirst should default to enabled", defaultPeer.isTryUdpFirst());
+        final Peer explicit = new Peer.Builder()
+                .parsePublicKey(new KeyPair().getPublicKey().toBase64())
+                .parseTryUdpFirst("true")
+                .build();
+        assertTrue(explicit.isTryUdpFirst());
+        final Peer disabled = new Peer.Builder()
+                .parsePublicKey(new KeyPair().getPublicKey().toBase64())
+                .setProxiedTunnel(true)
+                .parseProxyServer("proxy.example.com:443")
+                .setTryUdpFirst(false)
+                .build();
+        assertFalse(disabled.isTryUdpFirst());
+        final String text = disabled.toWgQuickString();
+        System.out.println("SERIALIZED (tryUdpFirst=false):\n" + text);
+        assertTrue("the disabled flag must be serialized", text.contains("TryUdpFirst = false"));
+        final Peer parsed = Peer.parse(Arrays.asList(text.split("\n")));
+        assertFalse("tryUdpFirst=false should survive a round trip", parsed.isTryUdpFirst());
+        // Disabling the proxy must not erase the TryUdpFirst setting either.
+        final Peer disabledProxy = new Peer.Builder()
+                .parsePublicKey(new KeyPair().getPublicKey().toBase64())
+                .setProxiedTunnel(false)
+                .setTryUdpFirst(false)
+                .build();
+        final Peer parsedDisabledProxy = Peer.parse(
+                Arrays.asList(disabledProxy.toWgQuickString().split("\n")));
+        assertFalse("tryUdpFirst=false should survive with the proxy disabled",
+                parsedDisabledProxy.isTryUdpFirst());
+        // An invalid value is rejected with the right location.
+        try {
+            new Peer.Builder().parseTryUdpFirst("sometimes");
+            fail("parseTryUdpFirst(\"sometimes\") must be rejected");
+        } catch (final BadConfigException e) {
+            assertEquals(BadConfigException.Location.TRY_UDP_FIRST, e.getLocation());
+        }
     }
 
     /**

@@ -21,7 +21,7 @@ import androidx.annotation.Nullable;
  */
 @NonNullForAll
 public class Statistics {
-    public record PeerStats(long rxBytes, long txBytes, long latestHandshakeEpochMillis) { }
+    public record PeerStats(long rxBytes, long txBytes, long latestHandshakeEpochMillis, @Nullable Boolean directUdp) { }
     private final Map<Key, PeerStats> stats = new HashMap<>();
     private long lastTouched = SystemClock.elapsedRealtime();
 
@@ -40,7 +40,25 @@ public class Statistics {
      *                          referenced by the provided {@link Key}. The value is in epoch milliseconds.
      */
     void add(final Key key, final long rxBytes, final long txBytes, final long latestHandshake) {
-        stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake));
+        stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake, null));
+        lastTouched = SystemClock.elapsedRealtime();
+    }
+
+    /**
+     * Records whether the given peer's traffic currently flows over direct UDP rather than the
+     * TLS proxy. Only meaningful for peers relayed by a backend that supports the TLS proxy; a
+     * peer with no known transport state keeps a {@code null} flag.
+     *
+     * @param key       A WireGuard public key bound to a particular peer
+     * @param directUdp Whether the peer's packets are currently being sent over direct UDP
+     */
+    void setDirectUdp(final Key key, final boolean directUdp) {
+        final PeerStats existing = stats.get(key);
+        if (existing == null)
+            stats.put(key, new PeerStats(0L, 0L, 0L, directUdp));
+        else
+            stats.put(key, new PeerStats(existing.rxBytes(), existing.txBytes(),
+                    existing.latestHandshakeEpochMillis(), directUdp));
         lastTouched = SystemClock.elapsedRealtime();
     }
 
