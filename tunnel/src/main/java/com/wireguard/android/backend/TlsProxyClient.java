@@ -49,8 +49,6 @@ public final class TlsProxyClient implements Closeable {
     private static final String TAG = "WireGuard/TlsProxy";
     private static final int MAX_FRAME_SIZE = 2048;
     private static final int CONNECT_TIMEOUT_MILLIS = 10000;
-    private static final long RECONNECT_BACKOFF_MS = 2000;
-
     private final VpnService vpnService;
     private final InetEndpoint server;
     @Nullable private final String tlsHostname;
@@ -62,7 +60,6 @@ public final class TlsProxyClient implements Closeable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean connecting = new AtomicBoolean();
     private final Object peerLock = new Object();
-    private long lastReconnectMs;
     @Nullable private InetSocketAddress peer;
     @Nullable private Runnable failureCallback;
 
@@ -86,7 +83,6 @@ public final class TlsProxyClient implements Closeable {
         this.pinnedPubkeys = pinnedPubkeys;
         this.tlsSocket = null;
         this.tlsToUdpThread = null;
-        this.lastReconnectMs = 0;
 
         // Bind to the IPv4 loopback explicitly: Android's InetAddress.getLoopbackAddress() returns
         // the IPv6 ::1, but the relay endpoint handed to WireGuard is the IPv4 127.0.0.1, and an
@@ -162,11 +158,6 @@ public final class TlsProxyClient implements Closeable {
         final Socket existing = tlsSocket;
         if (existing != null && !existing.isClosed())
             return;
-        if (connecting.get())
-            return; // another thread is connecting
-        final long now = System.currentTimeMillis();
-        if (now - lastReconnectMs < RECONNECT_BACKOFF_MS)
-            return; // backoff to avoid tight reconnect loop
         connecting.set(true);
         try {
             Log.i(TAG, "Connecting to TLS proxy " + server
@@ -202,11 +193,9 @@ public final class TlsProxyClient implements Closeable {
                         + ' ' + session.getCipherSuite() + " (SNI " + (sniApplied ? sniHostname : "<disabled>") + ')');
                 verifyPinnedPubkeys(secureSocket, pinnedPubkeys);
                 tlsSocket = secureSocket;
-                lastReconnectMs = now;
                 startTlsToUdpThread();
             } catch (final Exception e) {
                 Log.e(TAG, "Failed to connect to TLS proxy " + server + ": " + e);
-                lastReconnectMs = now;
                 try {
                     rawSocket.close();
                 } catch (final IOException ignored) {
