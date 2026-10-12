@@ -333,7 +333,9 @@ public final class GoBackend implements Backend {
                     }
                 }));
                 proxyClient = client;
-                goConfig = config.toWgUserspaceString(InetEndpoint.parse("127.0.0.1:" + client.getUdpPort()));
+                final InetEndpoint relayEndpoint = InetEndpoint.parse("127.0.0.1:" + client.getUdpPort());
+                Log.i(TAG, "TLS proxy active; overriding all peer endpoints with " + relayEndpoint);
+                goConfig = config.toWgUserspaceString(relayEndpoint);
             } else {
                 proxyClient = null;
                 goConfig = config.toWgUserspaceString();

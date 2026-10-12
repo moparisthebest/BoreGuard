@@ -88,6 +88,11 @@ public final class TlsProxyClient implements Closeable {
         udpSocket = new DatagramSocket(null);
         udpSocket.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
         vpnService.protect(udpSocket);
+        Log.i(TAG, "UDP relay listening on " + udpSocket.getLocalSocketAddress()
+                + "; WireGuard peer endpoint must point here");
+
+        Log.i(TAG, "Connecting to TLS proxy " + server
+                + (tlsHostname != null && !tlsHostname.trim().isEmpty() ? " (SNI " + tlsHostname.trim() + ')' : ""));
 
         final Socket rawSocket = new Socket();
         try {
@@ -98,19 +103,25 @@ public final class TlsProxyClient implements Closeable {
             final SSLSocket secureSocket = (SSLSocket) newInsecureSocketFactory().createSocket(
                     rawSocket, server.getHost(), server.getPort(), true);
             final String sniHostname = deriveSniHostname(server, tlsHostname);
+            boolean sniApplied = false;
             if (sniHostname != null) {
                 final SSLParameters parameters = secureSocket.getSSLParameters();
                 try {
                     parameters.setServerNames(Collections.singletonList(new SNIHostName(sniHostname)));
                     secureSocket.setSSLParameters(parameters);
+                    sniApplied = true;
                 } catch (final IllegalArgumentException ignored) {
                     // Invalid hostname for SNI; proceed without SNI.
                 }
             }
             secureSocket.startHandshake();
+            final javax.net.ssl.SSLSession session = secureSocket.getSession();
+            Log.i(TAG, "TLS handshake complete with " + server + ": " + session.getProtocol()
+                    + ' ' + session.getCipherSuite() + " (SNI " + (sniApplied ? sniHostname : "<disabled>") + ')');
             verifyPinnedPubkeys(secureSocket, pinnedPubkeys);
             tlsSocket = secureSocket;
         } catch (final IOException | GeneralSecurityException e) {
+            Log.e(TAG, "Failed to connect to TLS proxy " + server + ": " + e);
             try {
                 rawSocket.close();
             } catch (final IOException ignored) {
@@ -120,12 +131,15 @@ public final class TlsProxyClient implements Closeable {
         }
         new Thread(this::relayUdpToTls, "wireguard-proxy-udp-to-tls").start();
         new Thread(this::relayTlsToUdp, "wireguard-proxy-tls-to-udp").start();
+        Log.i(TAG, "Relay threads started; awaiting first WireGuard datagram on UDP port "
+                + udpSocket.getLocalPort());
     }
 
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true))
             return;
+        Log.i(TAG, "Closing relay");
         try {
             tlsSocket.close();
         } catch (final IOException ignored) {
@@ -163,17 +177,23 @@ public final class TlsProxyClient implements Closeable {
                     notifyFailure("UDP receive failed: " + e);
                 break;
             }
+            final boolean first;
             final boolean locked;
             synchronized (peerLock) {
-                if (peer == null) {
+                first = peer == null;
+                if (first) {
                     peer = (InetSocketAddress) packet.getSocketAddress();
                     locked = true;
                 } else {
                     locked = peer.equals(packet.getSocketAddress());
                 }
             }
-            if (!locked)
+            if (first)
+                Log.i(TAG, "Locked onto WireGuard peer " + peer + " (only this UDP source is relayed)");
+            if (!locked) {
+                Log.d(TAG, "Dropping UDP datagram from non-locked source " + packet.getSocketAddress());
                 continue;
+            }
             try {
                 writeFrame(packet.getData(), packet.getOffset(), packet.getLength());
             } catch (final IOException e) {
@@ -181,36 +201,50 @@ public final class TlsProxyClient implements Closeable {
                     notifyFailure("TLS write failed: " + e);
                 break;
             }
+            Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
+                    + " (" + wgMessageType(packet.getData(), packet.getOffset()) + ')');
         }
+        Log.i(TAG, "UDP -> TLS thread exited");
     }
 
     private void relayTlsToUdp() {
         final byte[] header = new byte[2];
-        while (!closed.get()) {
-            try {
-                final DataInputStream input = new DataInputStream(tlsSocket.getInputStream());
-                if (!readFully(input, header, header.length))
+        try {
+            final DataInputStream input = new DataInputStream(tlsSocket.getInputStream());
+            while (!closed.get()) {
+                if (!readFully(input, header, header.length)) {
+                    if (!closed.get())
+                        Log.w(TAG, "TLS proxy closed the connection (EOF at frame header)");
                     break;
+                }
                 final int length = (header[0] & 0xff) << 8 | header[1] & 0xff;
                 if (length == 0 || length > MAX_FRAME_SIZE) {
                     notifyFailure("Received invalid datagram length " + length + " from proxy");
                     break;
                 }
                 final byte[] payload = new byte[length];
-                if (!readFully(input, payload, payload.length))
+                if (!readFully(input, payload, payload.length)) {
+                    if (!closed.get())
+                        Log.w(TAG, "TLS proxy closed the connection mid-frame");
                     break;
+                }
                 final InetSocketAddress target;
                 synchronized (peerLock) {
                     target = peer;
                 }
-                if (target != null)
-                    udpSocket.send(new DatagramPacket(payload, payload.length, target));
-            } catch (final IOException e) {
-                if (!closed.get())
-                    notifyFailure("TLS read failed: " + e);
-                break;
+                if (target == null) {
+                    Log.d(TAG, "Dropping " + length + " B from proxy: no WireGuard peer locked yet");
+                    continue;
+                }
+                udpSocket.send(new DatagramPacket(payload, payload.length, target));
+                Log.d(TAG, "TLS -> UDP: " + length + " B to " + target
+                        + " (" + wgMessageType(payload, 0) + ')');
             }
+        } catch (final IOException e) {
+            if (!closed.get())
+                notifyFailure("TLS read failed: " + e);
         }
+        Log.i(TAG, "TLS -> UDP thread exited");
     }
 
     private static boolean readFully(final InputStream input, final byte[] buffer, final int length)
@@ -226,13 +260,33 @@ public final class TlsProxyClient implements Closeable {
     }
 
     private void writeFrame(final byte[] data, final int offset, final int length) throws IOException {
-        if (length == 0 || length > MAX_FRAME_SIZE)
+        if (length == 0 || length > MAX_FRAME_SIZE) {
+            Log.w(TAG, "Not sending frame of invalid length " + length + " to proxy");
             return;
+        }
         final OutputStream output = tlsSocket.getOutputStream();
         output.write(length >>> 8 & 0xff);
         output.write(length & 0xff);
         output.write(data, offset, length);
         output.flush();
+    }
+
+    /** Names the WireGuard message type identified by the first byte of a datagram. */
+    private static String wgMessageType(final byte[] data, final int offset) {
+        if (data.length <= offset)
+            return "empty";
+        switch (data[offset]) {
+            case 1:
+                return "handshake initiation";
+            case 2:
+                return "handshake response";
+            case 3:
+                return "cookie reply";
+            case 4:
+                return "transport data";
+            default:
+                return "unknown type " + (data[offset] & 0xff);
+        }
     }
 
     private static SSLSocketFactory newInsecureSocketFactory() throws GeneralSecurityException {
@@ -274,25 +328,27 @@ public final class TlsProxyClient implements Closeable {
 
     private static void verifyPinnedPubkeys(final SSLSocket secureSocket, @Nullable final String pinnedPubkeys)
             throws GeneralSecurityException, IOException {
-        if (pinnedPubkeys == null)
-            return;
         final List<String> pins = new ArrayList<>();
-        for (final String pin : pinnedPubkeys.split(";"))
-            if (!pin.trim().isEmpty())
-                pins.add(pin.trim());
-        if (pins.isEmpty())
-            return;
+        if (pinnedPubkeys != null)
+            for (final String pin : pinnedPubkeys.split(";"))
+                if (!pin.trim().isEmpty())
+                    pins.add(pin.trim());
         final Certificate[] certificates = secureSocket.getSession().getPeerCertificates();
         if (certificates.length == 0)
             throw new GeneralSecurityException("TLS proxy presented no certificate");
         final byte[] spki = ((X509Certificate) certificates[0]).getPublicKey().getEncoded();
         final byte[] digest = MessageDigest.getInstance("SHA-256").digest(spki);
         final String actualPin = "sha256//" + Base64.encodeToString(digest, Base64.NO_WRAP);
-        for (final String pin : pins)
-            if (pin.equalsIgnoreCase(actualPin))
-                return;
-        throw new GeneralSecurityException(
-                "TLS proxy certificate public key does not match any pinned key");
+        if (pins.isEmpty()) {
+            Log.i(TAG, "Pinning disabled; accepting certificate with pin " + actualPin);
+            return;
+        }
+        Log.d(TAG, "Server certificate pin is " + actualPin + "; expecting " + pins);
+        if (pins.contains(actualPin))
+            Log.i(TAG, "Server certificate matched a pinned key");
+        else
+            throw new GeneralSecurityException(
+                    "TLS proxy certificate public key does not match any pinned key");
     }
 
     private void notifyFailure(final String message) {
