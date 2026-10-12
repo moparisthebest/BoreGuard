@@ -312,6 +312,17 @@ public final class GoBackend implements Backend {
                 final VpnService.Builder builder = service.getBuilder();
                 builder.setSession(tunnel.getName());
 
+                // Exclude the VPN app itself from the VPN tunnel. This prevents its own traffic
+                // (including the TLS relay) from being routed back into the tunnel. Android does
+                // not allow mixing allowed and disallowed application lists.
+                if (config.getInterface().getIncludedApplications().isEmpty()) {
+                    try {
+                        builder.addDisallowedApplication(service.getPackageName());
+                    } catch (final Exception ignored) {
+                        // If the package isn't resolvable for any reason, ignore.
+                    }
+                }
+
                 for (final String excludedApplication : config.getInterface().getExcludedApplications())
                     builder.addDisallowedApplication(excludedApplication);
 

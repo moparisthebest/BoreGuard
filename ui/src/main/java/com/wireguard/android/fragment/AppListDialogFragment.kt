@@ -45,8 +45,10 @@ class AppListDialogFragment : DialogFragment() {
                 val applicationData: MutableList<ApplicationData> = ArrayList()
                 withContext(Dispatchers.IO) {
                     val packageInfos = getPackagesHoldingPermissions(pm, arrayOf(Manifest.permission.INTERNET))
+                    val selfPackageName = activity.packageName
                     packageInfos.forEach {
                         val packageName = it.packageName
+                        if (packageName == selfPackageName) return@forEach
                         val appInfo = it.applicationInfo ?: return@forEach
                         val appData =
                             ApplicationData(appInfo.loadIcon(pm), appInfo.loadLabel(pm).toString(), packageName, currentlySelectedApps.contains(packageName))
