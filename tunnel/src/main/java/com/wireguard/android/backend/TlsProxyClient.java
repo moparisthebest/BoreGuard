@@ -73,8 +73,9 @@ public final class TlsProxyClient implements Closeable {
     // The TLS connection currently being established; closed to abort it when UDP wins the race.
     @Nullable private volatile Socket connectingSocket;
     private final AtomicBoolean closed = new AtomicBoolean();
-    private final Object peerLock = new Object();
-    @Nullable private InetSocketAddress peer;
+    // Written exactly once — by the relay thread when the first datagram arrives — and only read
+    // afterwards, so a volatile field needs no locking on the per-datagram paths.
+    @Nullable private volatile InetSocketAddress peer;
     @Nullable private Runnable failureCallback;
 
     /** Which path most recently answered a handshake; {@code NONE} until the first response. */
@@ -84,7 +85,7 @@ public final class TlsProxyClient implements Closeable {
     // True from the moment a handshake goes out over both paths until the first response arrives.
     private final AtomicBoolean raceOpen = new AtomicBoolean();
 
-    @Nullable private DatagramSocket directSocket;
+    @Nullable private volatile DatagramSocket directSocket;
 
     /**
      * Creates a new wireguard-proxy client: binds the local UDP relay. The TLS connection to
@@ -228,7 +229,9 @@ public final class TlsProxyClient implements Closeable {
         failureCallback = callback;
     }
 
-    private synchronized void ensureConnected() throws IOException {
+    // Only ever called from the relay thread, so no locking is needed here; the state it touches
+    // (tlsSocket, connectingSocket, closed) is volatile and shared with the reader/abort threads.
+    private void ensureConnected() throws IOException {
         if (closed.get())
             throw new IOException("relay closed");
         final Socket existing = tlsSocket;
@@ -317,20 +320,11 @@ public final class TlsProxyClient implements Closeable {
                     notifyFailure("UDP receive failed: " + e);
                 break;
             }
-            final boolean first;
-            final boolean locked;
-            synchronized (peerLock) {
-                first = peer == null;
-                if (first) {
-                    peer = (InetSocketAddress) packet.getSocketAddress();
-                    locked = true;
-                } else {
-                    locked = peer.equals(packet.getSocketAddress());
-                }
-            }
-            if (first)
+            final InetSocketAddress locked = peer;
+            if (locked == null) {
+                peer = (InetSocketAddress) packet.getSocketAddress();
                 Log.i(TAG, "Locked onto WireGuard peer " + peer + " (only this UDP source is relayed)");
-            if (!locked) {
+            } else if (!locked.equals(packet.getSocketAddress())) {
                 Log.d(TAG, "Dropping UDP datagram from non-locked source " + packet.getSocketAddress());
                 continue;
             }
@@ -488,22 +482,29 @@ public final class TlsProxyClient implements Closeable {
      * changes, which is the same reason WireGuard's own UDP socket is created once, protected
      * once, and never recreated.
      */
-    private synchronized DatagramSocket ensureDirectSocket() throws IOException {
-        if (closed.get())
-            throw new IOException("relay closed");
-        if (directSocket != null)
-            return directSocket;
-        final DatagramSocket socket = new DatagramSocket(null);
-        // Bind to the wildcard address of the endpoint's address family, mirroring the explicit
-        // family of the relay socket so the source address can never drift between families.
-        final byte[] wildcard = directAddress.getAddress() instanceof Inet4Address ? new byte[4] : new byte[16];
-        socket.bind(new InetSocketAddress(InetAddress.getByAddress(wildcard), 0));
-        if (!vpnService.protect(socket))
-            Log.w(TAG, "VpnService.protect() refused the direct UDP socket; its traffic may be routed through the VPN tunnel");
-        socket.connect(directAddress);
-        directSocket = socket;
-        Log.i(TAG, "Direct UDP socket connected to " + directAddress);
-        return socket;
+    private DatagramSocket ensureDirectSocket() throws IOException {
+        // Fast path for the hot threads: only read the existing socket. The lock is taken only
+        // when a socket must actually be created (and by closeDirectSocket on shutdown).
+        final DatagramSocket existing = directSocket;
+        if (existing != null)
+            return existing;
+        synchronized (this) {
+            if (closed.get())
+                throw new IOException("relay closed");
+            if (directSocket != null)
+                return directSocket;
+            final DatagramSocket socket = new DatagramSocket(null);
+            // Bind to the wildcard address of the endpoint's address family, mirroring the explicit
+            // family of the relay socket so the source address can never drift between families.
+            final byte[] wildcard = directAddress.getAddress() instanceof Inet4Address ? new byte[4] : new byte[16];
+            socket.bind(new InetSocketAddress(InetAddress.getByAddress(wildcard), 0));
+            if (!vpnService.protect(socket))
+                Log.w(TAG, "VpnService.protect() refused the direct UDP socket; its traffic may be routed through the VPN tunnel");
+            socket.connect(directAddress);
+            directSocket = socket;
+            Log.i(TAG, "Direct UDP socket connected to " + directAddress);
+            return socket;
+        }
     }
 
     private synchronized void closeDirectSocket() {
@@ -573,10 +574,7 @@ public final class TlsProxyClient implements Closeable {
 
     /** Forwards a datagram to WireGuard; returns false when no peer source is locked yet. */
     private boolean forwardToWg(final byte[] data, final int offset, final int length) {
-        final InetSocketAddress target;
-        synchronized (peerLock) {
-            target = peer;
-        }
+        final InetSocketAddress target = peer;
         if (target == null)
             return false;
         try {
