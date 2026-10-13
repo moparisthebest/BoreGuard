@@ -1,6 +1,19 @@
 @file:Suppress("UnstableApiUsage")
 
+import java.util.Properties
+
 val pkg: String = providers.gradleProperty("wireguardPackageName").get()
+
+// Release signing is optional: if `keystore.properties` (gitignored) is present next to
+// `local.properties`, release builds are signed with that keystore; otherwise they fall back to
+// producing an unsigned APK so CI and fresh clones still build.
+val releaseKeystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val releaseStoreFile = releaseKeystoreProps.getProperty("storeFile")
+    ?.let { rootProject.file(it) }
+    ?.takeIf { it.exists() }
 
 plugins {
     alias(libs.plugins.android.application)
@@ -31,8 +44,21 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
         isCoreLibraryDesugaringEnabled = true
     }
+    signingConfigs {
+        if (releaseStoreFile != null) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseKeystoreProps.getProperty("storePassword")
+                keyAlias = releaseKeystoreProps.getProperty("keyAlias")
+                keyPassword = releaseKeystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
     buildTypes {
         release {
+            if (releaseStoreFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles("proguard-android-optimize.txt")
