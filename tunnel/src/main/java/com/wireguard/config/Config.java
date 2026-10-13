@@ -8,6 +8,7 @@ package com.wireguard.config;
 import com.wireguard.config.BadConfigException.Location;
 import com.wireguard.config.BadConfigException.Reason;
 import com.wireguard.config.BadConfigException.Section;
+import com.wireguard.crypto.Key;
 import com.wireguard.util.NonNullForAll;
 
 import java.io.BufferedReader;
@@ -18,6 +19,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 import androidx.annotation.Nullable;
@@ -174,11 +176,28 @@ public final class Config {
      * @return the {@code Config} represented as a series of "key=value" lines
      */
     public String toWgUserspaceString() {
+        return toWgUserspaceString(null);
+    }
+
+    /**
+     * Serializes the {@code Config} for use with the WireGuard cross-platform userspace API,
+     * overriding the endpoints of the given peers with local relay endpoints. This is used when
+     * peers' packets are proxied over TLS: each proxied peer is told to send its packets to its
+     * local relay, which forwards them to the proxy server. Peers without an entry keep their
+     * configured endpoint.
+     *
+     * @param relayEndpoints a map from each proxied peer's public key to the endpoint (e.g. a
+     *                       local UDP relay) that the peer should use, or {@code null} to use each
+     *                       peer's configured endpoint
+     * @return the {@code Config} represented as a series of "key=value" lines
+     */
+    public String toWgUserspaceString(@Nullable final Map<Key, InetEndpoint> relayEndpoints) {
         final StringBuilder sb = new StringBuilder();
         sb.append(interfaze.toWgUserspaceString());
         sb.append("replace_peers=true\n");
         for (final Peer peer : peers)
-            sb.append(peer.toWgUserspaceString());
+            sb.append(peer.toWgUserspaceString(
+                    relayEndpoints == null ? null : relayEndpoints.get(peer.getPublicKey())));
         return sb.toString();
     }
 

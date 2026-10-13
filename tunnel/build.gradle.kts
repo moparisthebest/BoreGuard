@@ -17,9 +17,21 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    namespace = "${pkg}.tunnel"
+    // Hard-coded for the same reason as in :ui — the tunnel code against `com.wireguard.android`
+    // would break if this followed a configurable package name.
+    namespace = "com.wireguard.android.tunnel"
+    buildFeatures {
+        buildConfig = true
+    }
     defaultConfig {
         minSdk = 24
+        // Per-packet trace logging (lengths and hashes) is compiled out of the normal hot paths
+        // unless explicitly requested at build time with -PwireguardTraceLogging=true.
+        buildConfigField(
+            "boolean",
+            "TRACE_LOGGING",
+            providers.gradleProperty("wireguardTraceLogging").orElse("false").get().toBoolean().toString(),
+        )
     }
     externalNativeBuild {
         cmake {
@@ -33,7 +45,7 @@ android {
         all {
             externalNativeBuild {
                 cmake {
-                    targets("libwg-go.so", "libwg.so", "libwg-quick.so")
+                    targets("libwg-boringtun.so", "libwg.so", "libwg-quick.so")
                     arguments("-DGRADLE_USER_HOME=${project.gradle.gradleUserHomeDir}")
                     arguments("-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON")
                 }

@@ -28,8 +28,8 @@ object QuantityFormatter {
         }
     }
 
-    fun formatEpochAgo(epochMillis: Long): String {
-        var span = (System.currentTimeMillis() - epochMillis) / 1000
+    fun formatAgo(ageMillis: Long): String {
+        var span = ageMillis / 1000
 
         if (span <= 0L)
             return RelativeDateTimeFormatter.getInstance().format(RelativeDateTimeFormatter.Direction.PLAIN, RelativeDateTimeFormatter.AbsoluteUnit.NOW)

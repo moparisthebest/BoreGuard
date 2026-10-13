@@ -127,13 +127,35 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
                     peer.transferLabel.visibility = View.VISIBLE
                     peer.transferText.visibility = View.VISIBLE
                 }
-                if (peerStats == null || peerStats.latestHandshakeEpochMillis == 0L) {
+                if (peerStats == null || peerStats.latestHandshakeAgeMillis == 0L) {
                     peer.latestHandshakeLabel.visibility = View.GONE
                     peer.latestHandshakeText.visibility = View.GONE
                 } else {
-                    peer.latestHandshakeText.text = QuantityFormatter.formatEpochAgo(peerStats.latestHandshakeEpochMillis)
+                    peer.latestHandshakeText.text = QuantityFormatter.formatAgo(peerStats.latestHandshakeAgeMillis)
                     peer.latestHandshakeLabel.visibility = View.VISIBLE
                     peer.latestHandshakeText.visibility = View.VISIBLE
+                }
+                // For proxied peers, show whether their traffic currently flows over direct UDP
+                // or the TLS proxy; the flag is null until a handshake is answered on either path.
+                val directUdp = peerStats?.directUdp
+                if (peer.item!!.isProxiedTunnel && directUdp != null) {
+                    peer.transportText.text = getString(if (directUdp) R.string.transport_udp else R.string.transport_tls)
+                    peer.transportLabel.visibility = View.VISIBLE
+                    peer.transportText.visibility = View.VISIBLE
+                } else {
+                    peer.transportLabel.visibility = View.GONE
+                    peer.transportText.visibility = View.GONE
+                }
+                // Show the certificate pin the proxy server presented on the last successful TLS
+                // handshake, so the user can copy it and set it as the configured pinned key.
+                val serverPin = peerStats?.serverPin
+                if (peer.item!!.isProxiedTunnel && !serverPin.isNullOrEmpty()) {
+                    peer.serverPinText.text = serverPin
+                    peer.serverPinLabel.visibility = View.VISIBLE
+                    peer.serverPinText.visibility = View.VISIBLE
+                } else {
+                    peer.serverPinLabel.visibility = View.GONE
+                    peer.serverPinText.visibility = View.GONE
                 }
             }
         } catch (e: Throwable) {
@@ -144,6 +166,10 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
                 peer.transferText.visibility = View.GONE
                 peer.latestHandshakeLabel.visibility = View.GONE
                 peer.latestHandshakeText.visibility = View.GONE
+                peer.transportLabel.visibility = View.GONE
+                peer.transportText.visibility = View.GONE
+                peer.serverPinLabel.visibility = View.GONE
+                peer.serverPinText.visibility = View.GONE
             }
         }
     }

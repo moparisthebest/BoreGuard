@@ -21,7 +21,7 @@ import androidx.annotation.Nullable;
  */
 @NonNullForAll
 public class Statistics {
-    public record PeerStats(long rxBytes, long txBytes, long latestHandshakeEpochMillis) { }
+    public record PeerStats(long rxBytes, long txBytes, long latestHandshakeAgeMillis, @Nullable Boolean directUdp, @Nullable String serverPin) { }
     private final Map<Key, PeerStats> stats = new HashMap<>();
     private long lastTouched = SystemClock.elapsedRealtime();
 
@@ -36,11 +36,47 @@ public class Statistics {
      *                          the provided {@link Key}. This value is in bytes
      * @param txBytes           The transmitted traffic for the {@link com.wireguard.config.Peer} referenced by
      *                          the provided {@link Key}. This value is in bytes.
-     * @param latestHandshake   The timestamp of the latest handshake for the {@link com.wireguard.config.Peer}
-     *                          referenced by the provided {@link Key}. The value is in epoch milliseconds.
+     * @param latestHandshake   The time elapsed since the latest handshake for the {@link com.wireguard.config.Peer}
+     *                          referenced by the provided {@link Key}. The value is in milliseconds.
      */
     void add(final Key key, final long rxBytes, final long txBytes, final long latestHandshake) {
-        stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake));
+        stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake, null, null));
+        lastTouched = SystemClock.elapsedRealtime();
+    }
+
+    /**
+     * Records whether the given peer's traffic currently flows over direct UDP rather than the
+     * TLS proxy. Only meaningful for peers relayed by a backend that supports the TLS proxy; a
+     * peer with no known transport state keeps a {@code null} flag.
+     *
+     * @param key       A WireGuard public key bound to a particular peer
+     * @param directUdp Whether the peer's packets are currently being sent over direct UDP
+     */
+    void setDirectUdp(final Key key, final boolean directUdp) {
+        final PeerStats existing = stats.get(key);
+        if (existing == null)
+            stats.put(key, new PeerStats(0L, 0L, 0L, directUdp, null));
+        else
+            stats.put(key, new PeerStats(existing.rxBytes(), existing.txBytes(),
+                    existing.latestHandshakeAgeMillis(), directUdp, existing.serverPin()));
+        lastTouched = SystemClock.elapsedRealtime();
+    }
+
+    /**
+     * Records the SHA-256 SPKI pin observed on the peer's most recent successful TLS proxy
+     * handshake. Kept separate from {@link #setDirectUdp} so each can be updated without clearing
+     * the other. Only meaningful for peers relayed over a TLS proxy.
+     *
+     * @param key       A WireGuard public key bound to a particular peer
+     * @param serverPin The {@code sha256//...} pin presented by the proxy server
+     */
+    void setServerPin(final Key key, final String serverPin) {
+        final PeerStats existing = stats.get(key);
+        if (existing == null)
+            stats.put(key, new PeerStats(0L, 0L, 0L, null, serverPin));
+        else
+            stats.put(key, new PeerStats(existing.rxBytes(), existing.txBytes(),
+                    existing.latestHandshakeAgeMillis(), existing.directUdp(), serverPin));
         lastTouched = SystemClock.elapsedRealtime();
     }
 

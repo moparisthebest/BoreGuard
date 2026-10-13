@@ -78,7 +78,9 @@ public class BadConfigException extends Exception {
         PERSISTENT_KEEPALIVE("PersistentKeepalive"),
         PRE_SHARED_KEY("PresharedKey"),
         PRIVATE_KEY("PrivateKey"),
-        PUBLIC_KEY("PublicKey");
+        PROXY_SERVER("ProxyServer"),
+        PUBLIC_KEY("PublicKey"),
+        TRY_UDP_FIRST("TryUdpFirst");
 
         private final String name;
 

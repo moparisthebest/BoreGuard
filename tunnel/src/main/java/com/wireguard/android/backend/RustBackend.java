@@ -24,7 +24,9 @@ import com.wireguard.crypto.KeyFormatException;
 import com.wireguard.util.NonNullForAll;
 
 import java.net.InetAddress;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -35,13 +37,14 @@ import androidx.annotation.Nullable;
 import androidx.collection.ArraySet;
 
 /**
- * Implementation of {@link Backend} that uses the wireguard-go userspace implementation to provide
- * WireGuard tunnels.
+ * Implementation of {@link Backend} that uses the BoringTun userspace implementation to provide
+ * WireGuard tunnels. It loads the BoringTun-based native library
+ * {@code libwg-boringtun.so}.
  */
 @NonNullForAll
-public final class GoBackend implements Backend {
+public final class RustBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
-    private static final String TAG = "WireGuard/GoBackend";
+    private static final String TAG = "WireGuard/RustBackend";
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
     private static CompletableFuture<VpnService> vpnService = new CompletableFuture<>();
     private final Context context;
@@ -50,12 +53,12 @@ public final class GoBackend implements Backend {
     private int currentTunnelHandle = -1;
 
     /**
-     * Public constructor for GoBackend.
+     * Public constructor for RustBackend.
      *
      * @param context An Android {@link Context}
      */
-    public GoBackend(final Context context) {
-        SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
+    public RustBackend(final Context context) {
+        SharedLibraryLoader.loadSharedLibrary(context, "wg-boringtun");
         this.context = context;
     }
 
@@ -70,10 +73,6 @@ public final class GoBackend implements Backend {
     }
 
     @Nullable private static native String wgGetConfig(int handle);
-
-    private static native int wgGetSocketV4(int handle);
-
-    private static native int wgGetSocketV6(int handle);
 
     private static native void wgTurnOff(int handle);
 
@@ -154,6 +153,9 @@ public final class GoBackend implements Backend {
                     tx = 0;
                 }
             } else if (line.startsWith("last_handshake_time_sec=")) {
+                // The uapi "get" output carries the time elapsed since the peer's
+                // last handshake, not an epoch timestamp; the value is the display
+                // age as-is.
                 if (key == null)
                     continue;
                 try {
@@ -177,9 +179,9 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * Get the version of the underlying wireguard-go library.
+     * Get the version of the underlying BoringTun library.
      *
-     * @return {@link String} value of the version of the wireguard-go library.
+     * @return {@link String} value of the version of the BoringTun library.
      */
     @Override
     public String getVersion() {
@@ -271,83 +273,99 @@ public final class GoBackend implements Backend {
                 return;
             }
 
-
-            dnsRetry: for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
-                // Pre-resolve IPs so they're cached when building the userspace string
+            for (int i = 0; i < DNS_RESOLUTION_RETRIES; ++i) {
+                // Pre-resolve the host of everything the tunnel will contact, so it is cached when
+                // building the userspace string and connecting. Identical hostnames are looked up
+                // only once.
+                final List<InetEndpoint> endpoints = new ArrayList<>();
                 for (final Peer peer : config.getPeers()) {
-                    final InetEndpoint ep = peer.getEndpoint().orElse(null);
-                    if (ep == null)
-                        continue;
-                    if (ep.getResolved().orElse(null) == null) {
-                        if (i < DNS_RESOLUTION_RETRIES - 1) {
-                            Log.w(TAG, "DNS host \"" + ep.getHost() + "\" failed to resolve; trying again");
-                            Thread.sleep(1000);
-                            continue dnsRetry;
-                        } else
-                            throw new BackendException(Reason.DNS_RESOLUTION_FAILURE, ep.getHost());
+                    final InetEndpoint endpoint = peer.getEndpoint().orElse(null);
+                    if (endpoint != null)
+                        endpoints.add(endpoint);
+                }
+                final Set<String> unresolved = InetEndpoint.resolveDistinctHosts(endpoints);
+                if (unresolved.isEmpty())
+                    break;
+                if (i < DNS_RESOLUTION_RETRIES - 1) {
+                    Log.w(TAG, "DNS hosts failed to resolve; trying again: "
+                            + String.join(", ", unresolved));
+                    Thread.sleep(1000);
+                } else {
+                    throw new BackendException(Reason.DNS_RESOLUTION_FAILURE,
+                            String.join(", ", unresolved));
+                }
+            }
+
+            try {
+                // Create the vpn tunnel with android API
+                final VpnService.Builder builder = service.getBuilder();
+                builder.setSession(tunnel.getName());
+
+                // Exclude the VPN app itself from the VPN tunnel, so its own traffic is not routed
+                // back into the tunnel. Android does not allow mixing allowed and disallowed
+                // application lists.
+                if (config.getInterface().getIncludedApplications().isEmpty()) {
+                    try {
+                        builder.addDisallowedApplication(service.getPackageName());
+                    } catch (final Exception ignored) {
+                        // If the package isn't resolvable for any reason, ignore.
                     }
                 }
-                break;
-            }
 
-            // Build config
-            final String goConfig = config.toWgUserspaceString();
+                for (final String excludedApplication : config.getInterface().getExcludedApplications())
+                    builder.addDisallowedApplication(excludedApplication);
 
-            // Create the vpn tunnel with android API
-            final VpnService.Builder builder = service.getBuilder();
-            builder.setSession(tunnel.getName());
+                for (final String includedApplication : config.getInterface().getIncludedApplications())
+                    builder.addAllowedApplication(includedApplication);
 
-            for (final String excludedApplication : config.getInterface().getExcludedApplications())
-                builder.addDisallowedApplication(excludedApplication);
+                for (final InetNetwork addr : config.getInterface().getAddresses())
+                    builder.addAddress(addr.getAddress(), addr.getMask());
 
-            for (final String includedApplication : config.getInterface().getIncludedApplications())
-                builder.addAllowedApplication(includedApplication);
+                for (final InetAddress addr : config.getInterface().getDnsServers())
+                    builder.addDnsServer(addr.getHostAddress());
 
-            for (final InetNetwork addr : config.getInterface().getAddresses())
-                builder.addAddress(addr.getAddress(), addr.getMask());
+                for (final String dnsSearchDomain : config.getInterface().getDnsSearchDomains())
+                    builder.addSearchDomain(dnsSearchDomain);
 
-            for (final InetAddress addr : config.getInterface().getDnsServers())
-                builder.addDnsServer(addr.getHostAddress());
-
-            for (final String dnsSearchDomain : config.getInterface().getDnsSearchDomains())
-                builder.addSearchDomain(dnsSearchDomain);
-
-            boolean sawDefaultRoute = false;
-            for (final Peer peer : config.getPeers()) {
-                for (final InetNetwork addr : peer.getAllowedIps()) {
-                    if (addr.getMask() == 0)
-                        sawDefaultRoute = true;
-                    builder.addRoute(addr.getAddress(), addr.getMask());
+                boolean sawDefaultRoute = false;
+                for (final Peer peer : config.getPeers()) {
+                    for (final InetNetwork addr : peer.getAllowedIps()) {
+                        if (addr.getMask() == 0)
+                            sawDefaultRoute = true;
+                        builder.addRoute(addr.getAddress(), addr.getMask());
+                    }
                 }
+
+                // "Kill-switch" semantics
+                if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
+                    builder.allowFamily(OsConstants.AF_INET);
+                    builder.allowFamily(OsConstants.AF_INET6);
+                }
+
+                builder.setMtu(config.getInterface().getMtu().orElse(1280));
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    builder.setMetered(false);
+                service.setUnderlyingNetworks(null);
+
+                builder.setBlocking(true);
+                try (final ParcelFileDescriptor tun = builder.establish()) {
+                    if (tun == null)
+                        throw new BackendException(Reason.TUN_CREATION_ERROR);
+
+                    final String goConfig = config.toWgUserspaceString();
+
+                    Log.d(TAG, "BoringTun backend " + wgVersion());
+                    currentTunnelHandle = wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+                }
+                if (currentTunnelHandle < 0)
+                    throw new BackendException(Reason.ACTIVATION_ERROR_CODE, currentTunnelHandle);
+
+                currentTunnel = tunnel;
+                currentConfig = config;
+            } catch (final Exception e) {
+                throw e;
             }
-
-            // "Kill-switch" semantics
-            if (!(sawDefaultRoute && config.getPeers().size() == 1)) {
-                builder.allowFamily(OsConstants.AF_INET);
-                builder.allowFamily(OsConstants.AF_INET6);
-            }
-
-            builder.setMtu(config.getInterface().getMtu().orElse(1280));
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                builder.setMetered(false);
-            service.setUnderlyingNetworks(null);
-
-            builder.setBlocking(true);
-            try (final ParcelFileDescriptor tun = builder.establish()) {
-                if (tun == null)
-                    throw new BackendException(Reason.TUN_CREATION_ERROR);
-                Log.d(TAG, "Go backend " + wgVersion());
-                currentTunnelHandle = wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
-            }
-            if (currentTunnelHandle < 0)
-                throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, currentTunnelHandle);
-
-            currentTunnel = tunnel;
-            currentConfig = config;
-
-            service.protect(wgGetSocketV4(currentTunnelHandle));
-            service.protect(wgGetSocketV6(currentTunnelHandle));
         } else {
             if (currentTunnelHandle == -1) {
                 Log.w(TAG, "Tunnel already down");
@@ -367,7 +385,7 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * Callback for {@link GoBackend} that is invoked when {@link VpnService} is started by the
+     * Callback for {@link RustBackend} that is invoked when {@link VpnService} is started by the
      * system's Always-On VPN mode.
      */
     public interface AlwaysOnCallback {
@@ -375,10 +393,10 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * {@link android.net.VpnService} implementation for {@link GoBackend}
+     * {@link android.net.VpnService} implementation for {@link RustBackend}
      */
     public static class VpnService extends android.net.VpnService {
-        @Nullable private GoBackend owner;
+        @Nullable private RustBackend owner;
 
         public Builder getBuilder() {
             return new Builder();
@@ -421,7 +439,7 @@ public final class GoBackend implements Backend {
             return super.onStartCommand(intent, flags, startId);
         }
 
-        public void setOwner(final GoBackend owner) {
+        public void setOwner(final RustBackend owner) {
             this.owner = owner;
         }
     }

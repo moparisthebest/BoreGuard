@@ -1,0 +1,111 @@
+# Vendored from the boringtun 0.7.1 crate (https://crates.io/crates/boringtun,
+# https://github.com/cloudflare/boringtun), BSD-3-Clause.
+#
+# Forked for use in the WireGuard for Android userspace backend. The `device`
+# module has been adapted so a device can be created directly from an
+# existing TUN file descriptor (as provided by Android's VpnService), so the
+# tun name is given as the file descriptor number. The Unix "uapi" socket and
+# the privilege-dropping code have been removed, because the app talks to the
+# device over JNI instead; see libwg-boringtun for that bridge.
+
+[package]
+edition = "2018"
+name = "boringtun"
+version = "0.7.1"
+authors = [
+    "Noah Kennedy <nkennedy@cloudflare.com>",
+    "Andy Grover <agrover@cloudflare.com>",
+    "Jeff Hiner <jhiner@cloudflare.com>",
+]
+description = "an implementation of the WireGuard® protocol designed for portability and speed"
+license = "BSD-3-Clause"
+repository = "https://github.com/cloudflare/boringtun"
+
+[features]
+default = ["device"]
+device = [
+    "socket2",
+    "thiserror",
+]
+
+[lib]
+name = "boringtun"
+crate-type = [
+    "rlib",
+    "staticlib",
+]
+path = "src/lib.rs"
+
+[dependencies.aead]
+version = "0.5.0-pre.2"
+
+[dependencies.base64]
+version = "0.22"
+
+[dependencies.blake2]
+version = "0.10"
+
+[dependencies.chacha20poly1305]
+version = "0.10.0-pre.1"
+
+[dependencies.hex]
+version = "0.4"
+
+[dependencies.hmac]
+version = "0.12"
+
+[dependencies.ip_network]
+version = "0.4.1"
+
+[dependencies.ip_network_table]
+version = "0.2.0"
+
+[dependencies.libc]
+version = "0.2"
+
+[dependencies.parking_lot]
+version = "0.12"
+
+[dependencies.portable-atomic]
+version = "1.13.1"
+features = ["fallback"]
+
+[dependencies.rand_core]
+version = "0.6.4"
+features = ["getrandom"]
+
+[dependencies.ring]
+version = "0.17"
+
+[dependencies.socket2]
+version = "0.4.7"
+features = ["all"]
+optional = true
+
+[dependencies.thiserror]
+version = "1"
+optional = true
+
+[dependencies.tracing]
+version = "0.1.40"
+
+[dependencies.untrusted]
+version = "0.9.0"
+
+[dependencies.x25519-dalek]
+version = "2.0.1"
+features = [
+    "reusable_secrets",
+    "static_secrets",
+]
+
+[dev-dependencies.etherparse]
+version = "0.13"
+
+[target."cfg(unix)".dependencies.nix]
+version = "0.31"
+features = [
+    "time",
+    "user",
+]
+default-features = false
