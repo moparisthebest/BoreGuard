@@ -329,6 +329,10 @@ public final class TlsProxyClient implements Closeable {
         // single write. No per-packet allocations.
         final byte[] frame = new byte[2 + MAX_FRAME_SIZE];
         final DatagramPacket packet = new DatagramPacket(frame, 2, MAX_FRAME_SIZE);
+        // Reused for every direct-UDP send so the hot path allocates nothing per datagram. Only
+        // reachable when "Try UDP first" is enabled, mirroring where sendDirect is called.
+        final DatagramPacket directPacket = directAddress == null ? null
+                : new DatagramPacket(frame, 2, 0, directAddress);
         while (!closed.get()) {
             packet.setLength(MAX_FRAME_SIZE);
             try {
@@ -347,7 +351,7 @@ public final class TlsProxyClient implements Closeable {
                 continue;
             }
             if (directAddress != null) {
-                routeOutgoing(frame, packet.getLength());
+                routeOutgoing(frame, packet.getLength(), directPacket);
             } else {
                 sendOverTls(frame, packet.getLength());
                 if (TRACE_LOGGING) {
@@ -365,6 +369,8 @@ public final class TlsProxyClient implements Closeable {
         // into frame[2..], so each received frame is forwarded straight out of the buffer with
         // no per-frame allocation.
         final byte[] frame = new byte[2 + MAX_FRAME_SIZE];
+        // Reused for every datagram forwarded to WireGuard, so the receive path allocates nothing.
+        final DatagramPacket forwardPacket = new DatagramPacket(frame, 2, 0);
         Socket current = tlsSocket;
         if (current == null || current.isClosed())
             return;
@@ -386,7 +392,7 @@ public final class TlsProxyClient implements Closeable {
                         Log.w(TAG, "TLS proxy closed the connection mid-frame");
                     break;
                 }
-                if (!forwardToWg(frame, 2, length)) {
+                if (!forwardToWg(forwardPacket, frame, 2, length)) {
                     Log.d(TAG, "Dropping " + length + " B from proxy: no WireGuard peer locked yet"
                             + " sha1=" + sha1Base64(frame, 2, length));
                     continue;
@@ -416,7 +422,7 @@ public final class TlsProxyClient implements Closeable {
      * {@code frame[2..]}, leaving the first two bytes for the length prefix written by
      * {@link #writeFrame}.
      */
-    private void routeOutgoing(final byte[] frame, final int length) {
+    private void routeOutgoing(final byte[] frame, final int length, final DatagramPacket directPacket) {
         final boolean isInitiation = length > 0 && frame[2] == WG_TYPE_HANDSHAKE_INITIATION;
         if (isInitiation)
             raceOpen.set(true);
@@ -425,7 +431,7 @@ public final class TlsProxyClient implements Closeable {
         // TLS is the winning path, data packets skip the direct send; if the TLS connection died,
         // they go direct too and reconnect TLS below.
         if (isInitiation || activePath != ActivePath.TLS || tls == null)
-            sendDirect(frame, length);
+            sendDirect(directPacket, length);
         if (tls != null) {
             try {
                 writeFrame(frame, length);
@@ -466,8 +472,11 @@ public final class TlsProxyClient implements Closeable {
         }
     }
 
-    /** Sends a datagram to the peer's direct endpoint; failures are logged and the packet dropped. */
-    private void sendDirect(final byte[] frame, final int length) {
+    /**
+     * Sends a datagram to the peer's direct endpoint, reusing the caller's {@link DatagramPacket}
+     * so the hot path performs no allocation; failures are logged and the packet dropped.
+     */
+    private void sendDirect(final DatagramPacket packet, final int length) {
         final DatagramSocket socket;
         try {
             socket = ensureDirectSocket();
@@ -477,11 +486,16 @@ public final class TlsProxyClient implements Closeable {
         }
         try {
             // The payload starts at frame[2]; the length prefix slots (if already written) are
-            // not part of the datagram.
-            socket.send(new DatagramPacket(frame, 2, length, directAddress));
+            // not part of the datagram. The packet's buffer and offset are fixed for the life of
+            // the relay, so only the length changes per send.
+            packet.setLength(length);
+            socket.send(packet);
             if (TRACE_LOGGING) {
+                final byte[] data = packet.getData();
+                final int offset = packet.getOffset();
                 Log.d(TAG, "WireGuard -> UDP (direct): " + length + " B to " + directAddress
-                        + " (" + wgMessageType(frame, 2) + ") sha1=" + sha1Base64(frame, 2, length));
+                        + " (" + wgMessageType(data, offset) + ") sha1="
+                        + sha1Base64(data, offset, length));
             }
         } catch (final IOException e) {
             // Transient failures (no network at the moment, an ICMP unreachable reported back)
@@ -537,6 +551,8 @@ public final class TlsProxyClient implements Closeable {
     private void relayDirectToWg() {
         final byte[] buffer = new byte[MAX_FRAME_SIZE];
         final DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+        // Reused for every datagram forwarded to WireGuard, so the receive path allocates nothing.
+        final DatagramPacket forwardPacket = new DatagramPacket(buffer, 0, 0);
         while (!closed.get()) {
             packet.setLength(buffer.length);
             try {
@@ -550,7 +566,7 @@ public final class TlsProxyClient implements Closeable {
                 Log.w(TAG, "Direct UDP receive failed: " + e);
                 continue;
             }
-            if (!forwardToWg(packet.getData(), packet.getOffset(), packet.getLength())) {
+            if (!forwardToWg(forwardPacket, packet.getData(), packet.getOffset(), packet.getLength())) {
                 Log.d(TAG, "Dropping " + packet.getLength() + " B from " + directAddress
                         + ": no WireGuard peer locked yet sha1="
                         + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
@@ -590,13 +606,18 @@ public final class TlsProxyClient implements Closeable {
         Log.i(TAG, "TLS answered the handshake first; using the proxy until the next handshake is raced over both paths");
     }
 
-    /** Forwards a datagram to WireGuard; returns false when no peer source is locked yet. */
-    private boolean forwardToWg(final byte[] data, final int offset, final int length) {
+    /**
+     * Forwards a datagram to WireGuard, reusing the caller's {@link DatagramPacket} so the hot
+     * path performs no allocation; returns false when no peer source is locked yet.
+     */
+    private boolean forwardToWg(final DatagramPacket out, final byte[] data, final int offset, final int length) {
         final InetSocketAddress target = peer;
         if (target == null)
             return false;
+        out.setData(data, offset, length);
+        out.setSocketAddress(target);
         try {
-            udpSocket.send(new DatagramPacket(data, offset, length, target));
+            udpSocket.send(out);
         } catch (final IOException e) {
             Log.w(TAG, "Failed to forward datagram to WireGuard at " + target + ": " + e);
         }
