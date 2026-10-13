@@ -535,11 +535,18 @@ public final class TlsProxyClient implements Closeable {
     /**
      * Returns the direct-UDP channel, creating it on first use. In practice this means "created
      * once at tunnel up": the direct reader thread calls this immediately and then just blocks
-     * in receive, and the same socket then lives until the relay closes. It is bound to the
-     * wildcard address and only marked to bypass the VPN — never to a particular network — so
-     * the kernel re-resolves its route on each send and it keeps working across network
-     * changes, which is the same reason WireGuard's own UDP socket is created once, protected
-     * once, and never recreated.
+     * in receive, and the same socket then lives until the relay closes.
+     * <p>
+     * The channel is deliberately left <em>unconnected</em>, so every datagram is sent with an
+     * explicit destination address. On Linux a connected UDP socket takes the cached-destination
+     * send path: once connected, both Android's {@code DatagramSocket} and NIO's
+     * {@code DatagramChannel} hand the kernel a NULL destination, and {@code udp_sendmsg} then
+     * reuses the route it resolved at connect time ({@code sk_dst_check}). If the default network
+     * changes underneath that socket the cached route can keep pointing at the old network,
+     * black-holing the direct path until something else happens to force a re-resolve. Sending on
+     * an unconnected socket goes through a full {@code ip_route_output_flow} lookup every time, so
+     * it always follows the current network — the same reason WireGuard's own UDP socket is
+     * created once, protected once, and never recreated.
      */
     private DatagramChannel ensureDirectChannel() throws IOException {
         // Fast path for the hot threads: only read the existing channel. The lock is taken only
@@ -561,9 +568,9 @@ public final class TlsProxyClient implements Closeable {
             channel.bind(new InetSocketAddress(InetAddress.getByAddress(wildcard), 0));
             if (!vpnService.protect(channel.socket()))
                 Log.w(TAG, "VpnService.protect() refused the direct UDP socket; its traffic may be routed through the VPN tunnel");
-            channel.connect(directAddress);
             directChannel = channel;
-            Log.i(TAG, "Direct UDP socket connected to " + directAddress);
+            Log.i(TAG, "Direct UDP socket bound to " + channel.getLocalAddress()
+                    + ", sending to " + directAddress);
             return channel;
         }
     }
@@ -595,15 +602,26 @@ public final class TlsProxyClient implements Closeable {
                 }
             }
             buffer.clear();
+            final SocketAddress source;
             try {
-                channel.receive(buffer);
+                source = channel.receive(buffer);
             } catch (final IOException e) {
                 if (closed.get())
                     break;
-                // The only expected failure is a transient one (e.g. an ICMP unreachable
-                // reported by the kernel); it is consumed here and the loop carries on with
+                // The only expected failure is a transient one (e.g. a transient error while a
+                // network change is settling); it is consumed here and the loop carries on with
                 // the same channel, which blocks again unless the relay is shutting down.
                 Log.w(TAG, "Direct UDP receive failed: " + e);
+                continue;
+            }
+            if (source == null)
+                continue;
+            // The direct socket is unconnected (see ensureDirectChannel), so it also receives
+            // anything else that happens to address its port; forward only the peer's datagrams,
+            // exactly as the connected socket this replaced filtered in the kernel.
+            if (!directAddress.equals(source)) {
+                if (TRACE_LOGGING)
+                    Log.d(TAG, "Dropping direct datagram from unexpected source " + source);
                 continue;
             }
             final int length = buffer.position();
