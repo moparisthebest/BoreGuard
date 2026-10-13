@@ -7,6 +7,7 @@ package com.wireguard.android.backend;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -48,6 +49,7 @@ import androidx.collection.ArraySet;
 public final class GoBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
     private static final String TAG = "WireGuard/GoBackend";
+    private static final String PROXY_SERVER_PINS_PREFS = "proxy_server_pins";
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
     private static CompletableFuture<VpnService> vpnService = new CompletableFuture<>();
     private final Context context;
@@ -55,10 +57,11 @@ public final class GoBackend implements Backend {
     @Nullable private Tunnel currentTunnel;
     private int currentTunnelHandle = -1;
     private final Map<Key, TlsProxyClient> proxyClients = new HashMap<>();
-    // The last SHA-256 SPKI pin observed for each proxied peer. Deliberately survives
-    // closeProxyClients() so the tunnel details screen can still show (and copy) the pin after
-    // the tunnel is brought down, letting the user pin it in the config.
-    private final Map<Key, String> lastServerPins = new HashMap<>();
+    // The last SHA-256 SPKI pin observed for each proxied peer, keyed by the peer's public key.
+    // Persisted to SharedPreferences and reloaded on construction, so the tunnel details screen can
+    // still show (and copy) the pin after the tunnel is brought down or the app is restarted,
+    // letting the user pin it in the config.
+    private final Map<Key, String> lastServerPins;
 
     /**
      * Public constructor for GoBackend.
@@ -68,6 +71,7 @@ public final class GoBackend implements Backend {
     public GoBackend(final Context context) {
         SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
         this.context = context;
+        this.lastServerPins = loadServerPins(context);
     }
 
     /**
@@ -194,16 +198,16 @@ public final class GoBackend implements Backend {
             else if (path == TlsProxyClient.ActivePath.TLS)
                 stats.setDirectUdp(entry.getKey(), false);
             final String pin = entry.getValue().getServerPin();
-            if (pin != null)
-                lastServerPins.put(entry.getKey(), pin);
+            if (pin != null && !pin.equals(lastServerPins.put(entry.getKey(), pin)))
+                persistServerPin(entry.getKey(), pin);
         }
         return applyLastServerPins(stats);
     }
 
     /**
-     * Copies every pin observed this session into the given statistics, including peers whose TLS
-     * clients have already been closed, so the details screen can still display (and copy) the
-     * last connected pin after the tunnel is brought down.
+     * Copies every remembered pin into the given statistics, including peers whose TLS clients have
+     * already been closed, so the details screen can still display (and copy) the last connected
+     * pin after the tunnel is brought down or the app is restarted.
      *
      * @param stats the statistics to populate
      * @return the same {@code stats} instance, for convenient {@code return} statements
@@ -212,6 +216,41 @@ public final class GoBackend implements Backend {
         for (final Map.Entry<Key, String> entry : lastServerPins.entrySet())
             stats.setServerPin(entry.getKey(), entry.getValue());
         return stats;
+    }
+
+    /**
+     * Loads the previously persisted server pins, keyed by each peer's public key in hex form.
+     * Entries that are malformed or use a non-string value are ignored.
+     *
+     * @param context the application context used for storage
+     * @return the remembered pins, or an empty map if none have been stored
+     */
+    private static Map<Key, String> loadServerPins(final Context context) {
+        final Map<Key, String> pins = new HashMap<>();
+        final SharedPreferences prefs =
+                context.getSharedPreferences(PROXY_SERVER_PINS_PREFS, Context.MODE_PRIVATE);
+        for (final Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+            if (!(entry.getValue() instanceof String))
+                continue;
+            try {
+                pins.put(Key.fromHex(entry.getKey()), (String) entry.getValue());
+            } catch (final KeyFormatException ignored) {
+                // Ignore anything that is not a well-formed public key.
+            }
+        }
+        return pins;
+    }
+
+    /**
+     * Stores an observed server pin so it survives the tunnel being torn down and the app being
+     * restarted.
+     *
+     * @param key the peer's public key
+     * @param pin the {@code sha256//...} pin observed on the TLS handshake
+     */
+    private void persistServerPin(final Key key, final String pin) {
+        context.getSharedPreferences(PROXY_SERVER_PINS_PREFS, Context.MODE_PRIVATE)
+                .edit().putString(key.toHex(), pin).apply();
     }
 
     /**
