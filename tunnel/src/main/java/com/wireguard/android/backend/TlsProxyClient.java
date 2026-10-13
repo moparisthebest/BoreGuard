@@ -16,7 +16,6 @@ import com.wireguard.config.ParseException;
 import com.wireguard.util.NonNullForAll;
 
 import java.io.Closeable;
-import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -60,6 +59,7 @@ public final class TlsProxyClient implements Closeable {
     private static final int MAX_FRAME_SIZE = 2048;
     private static final int CONNECT_TIMEOUT_MILLIS = 10000;
     private static final byte WG_TYPE_HANDSHAKE_INITIATION = 1;
+    private static final byte WG_TYPE_HANDSHAKE_RESPONSE = 2;
     private final VpnService vpnService;
     private final InetEndpoint server;
     @Nullable private final String tlsHostname;
@@ -346,18 +346,22 @@ public final class TlsProxyClient implements Closeable {
             if (locked == null) {
                 peer = (InetSocketAddress) packet.getSocketAddress();
                 Log.i(TAG, "Locked onto WireGuard peer " + peer + " (only this UDP source is relayed)");
-            } else if (!locked.equals(packet.getSocketAddress())) {
+            } else if (!locked.getAddress().equals(packet.getAddress())
+                    || locked.getPort() != packet.getPort()) {
+                // Compare address and port directly: DatagramPacket.getSocketAddress() allocates a
+                // fresh InetSocketAddress on every call, which is exactly what the hot path must not do.
                 Log.d(TAG, "Dropping UDP datagram from non-locked source " + packet.getSocketAddress());
                 continue;
             }
+            final int length = packet.getLength();
             if (directAddress != null) {
-                routeOutgoing(frame, packet.getLength(), directPacket);
+                routeOutgoing(frame, length, directPacket);
             } else {
-                sendOverTls(frame, packet.getLength());
+                sendOverTls(frame, length);
                 if (TRACE_LOGGING) {
-                    Log.d(TAG, "UDP -> TLS: " + packet.getLength() + " B from " + peer
+                    Log.d(TAG, "UDP -> TLS: " + length + " B from " + peer
                             + " (" + wgMessageType(frame, 2) + ") sha1="
-                            + sha1Base64(frame, 2, packet.getLength()));
+                            + sha1Base64(frame, 2, length));
                 }
             }
         }
@@ -375,7 +379,7 @@ public final class TlsProxyClient implements Closeable {
         if (current == null || current.isClosed())
             return;
         try {
-            final DataInputStream input = new DataInputStream(current.getInputStream());
+            final InputStream input = current.getInputStream();
             while (!closed.get() && current == tlsSocket && !current.isClosed()) {
                 if (!readFully(input, frame, 0, 2)) {
                     if (!closed.get())
@@ -392,12 +396,15 @@ public final class TlsProxyClient implements Closeable {
                         Log.w(TAG, "TLS proxy closed the connection mid-frame");
                     break;
                 }
-                if (!forwardToWg(forwardPacket, frame, 2, length)) {
+                if (!forwardToWg(forwardPacket, length)) {
                     Log.d(TAG, "Dropping " + length + " B from proxy: no WireGuard peer locked yet"
                             + " sha1=" + sha1Base64(frame, 2, length));
                     continue;
                 }
-                onTlsResponse();
+                // Only a handshake response can decide the race; ordinary transport data (the bulk
+                // of the traffic) must not pay for an atomic read-modify-write on every packet.
+                if (frame[2] == WG_TYPE_HANDSHAKE_RESPONSE)
+                    onTlsResponse();
                 if (TRACE_LOGGING) {
                     Log.d(TAG, "TLS -> WireGuard: " + length + " B ("
                             + wgMessageType(frame, 2) + ") sha1=" + sha1Base64(frame, 2, length));
@@ -553,10 +560,24 @@ public final class TlsProxyClient implements Closeable {
         final DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
         // Reused for every datagram forwarded to WireGuard, so the receive path allocates nothing.
         final DatagramPacket forwardPacket = new DatagramPacket(buffer, 0, 0);
+        // Cached once acquired: the socket is created once and only torn down at shutdown, so the
+        // per-datagram path must not re-read the volatile field every iteration. Retry while it is
+        // still null so a transient creation failure does not permanently kill the direct path.
+        DatagramSocket socket = null;
         while (!closed.get()) {
             packet.setLength(buffer.length);
+            if (socket == null) {
+                try {
+                    socket = ensureDirectSocket();
+                } catch (final IOException e) {
+                    if (closed.get())
+                        break;
+                    Log.w(TAG, "Cannot open direct UDP socket: " + e);
+                    continue;
+                }
+            }
             try {
-                ensureDirectSocket().receive(packet);
+                socket.receive(packet);
             } catch (final IOException e) {
                 if (closed.get())
                     break;
@@ -566,17 +587,21 @@ public final class TlsProxyClient implements Closeable {
                 Log.w(TAG, "Direct UDP receive failed: " + e);
                 continue;
             }
-            if (!forwardToWg(forwardPacket, packet.getData(), packet.getOffset(), packet.getLength())) {
-                Log.d(TAG, "Dropping " + packet.getLength() + " B from " + directAddress
+            final int length = packet.getLength();
+            if (!forwardToWg(forwardPacket, length)) {
+                Log.d(TAG, "Dropping " + length + " B from " + directAddress
                         + ": no WireGuard peer locked yet sha1="
-                        + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+                        + sha1Base64(buffer, 0, length));
                 continue;
             }
-            onUdpResponse();
+            // Only a handshake response can decide the race; ordinary transport data (the bulk of
+            // the traffic) must not pay for an atomic read-modify-write on every packet.
+            if (length > 0 && buffer[0] == WG_TYPE_HANDSHAKE_RESPONSE)
+                onUdpResponse();
             if (TRACE_LOGGING) {
-                Log.d(TAG, "UDP (direct) -> WireGuard: " + packet.getLength() + " B ("
-                        + wgMessageType(packet.getData(), packet.getOffset()) + ") sha1="
-                        + sha1Base64(packet.getData(), packet.getOffset(), packet.getLength()));
+                Log.d(TAG, "UDP (direct) -> WireGuard: " + length + " B ("
+                        + wgMessageType(buffer, 0) + ") sha1="
+                        + sha1Base64(buffer, 0, length));
             }
         }
         Log.i(TAG, "Direct UDP -> WireGuard thread exited");
@@ -608,13 +633,14 @@ public final class TlsProxyClient implements Closeable {
 
     /**
      * Forwards a datagram to WireGuard, reusing the caller's {@link DatagramPacket} so the hot
-     * path performs no allocation; returns false when no peer source is locked yet.
+     * path performs no allocation; returns false when no peer source is locked yet. The packet
+     * already carries its own buffer and offset, so only its length changes per datagram.
      */
-    private boolean forwardToWg(final DatagramPacket out, final byte[] data, final int offset, final int length) {
+    private boolean forwardToWg(final DatagramPacket out, final int length) {
         final InetSocketAddress target = peer;
         if (target == null)
             return false;
-        out.setData(data, offset, length);
+        out.setLength(length);
         out.setSocketAddress(target);
         try {
             udpSocket.send(out);
@@ -626,9 +652,10 @@ public final class TlsProxyClient implements Closeable {
 
     private static boolean readFully(final InputStream input, final byte[] buffer, final int offset,
                                      final int length) throws IOException {
+        final int end = offset + length;
         int off = offset;
-        while (off < offset + length) {
-            final int count = input.read(buffer, off, offset + length - off);
+        while (off < end) {
+            final int count = input.read(buffer, off, end - off);
             if (count < 0)
                 return false;
             off += count;
