@@ -42,8 +42,10 @@ import androidx.annotation.Nullable;
 import androidx.collection.ArraySet;
 
 /**
- * Implementation of {@link Backend} that uses the wireguard-go userspace implementation to provide
- * WireGuard tunnels.
+ * Implementation of {@link Backend} that uses the BoringTun userspace implementation to provide
+ * WireGuard tunnels. (The class is kept named {@code GoBackend} for compatibility with the
+ * published tunnel library API; the native library it loads is now the BoringTun-based
+ * {@code libwg-boringtun.so}.)
  */
 @NonNullForAll
 public final class GoBackend implements Backend {
@@ -69,7 +71,7 @@ public final class GoBackend implements Backend {
      * @param context An Android {@link Context}
      */
     public GoBackend(final Context context) {
-        SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
+        SharedLibraryLoader.loadSharedLibrary(context, "wg-boringtun");
         this.context = context;
         this.lastServerPins = loadServerPins(context);
     }
@@ -254,9 +256,9 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * Get the version of the underlying wireguard-go library.
+     * Get the version of the underlying BoringTun library.
      *
-     * @return {@link String} value of the version of the wireguard-go library.
+     * @return {@link String} value of the version of the BoringTun library.
      */
     @Override
     public String getVersion() {
@@ -499,7 +501,7 @@ public final class GoBackend implements Backend {
                     }
                     final String goConfig = config.toWgUserspaceString(relayEndpoints);
 
-                    Log.d(TAG, "Go backend " + wgVersion());
+                    Log.d(TAG, "BoringTun backend " + wgVersion());
                     currentTunnelHandle = wgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
                 }
                 if (currentTunnelHandle < 0)
