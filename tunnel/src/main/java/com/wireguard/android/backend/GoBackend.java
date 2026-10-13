@@ -55,6 +55,10 @@ public final class GoBackend implements Backend {
     @Nullable private Tunnel currentTunnel;
     private int currentTunnelHandle = -1;
     private final Map<Key, TlsProxyClient> proxyClients = new HashMap<>();
+    // The last SHA-256 SPKI pin observed for each proxied peer. Deliberately survives
+    // closeProxyClients() so the tunnel details screen can still show (and copy) the pin after
+    // the tunnel is brought down, letting the user pin it in the config.
+    private final Map<Key, String> lastServerPins = new HashMap<>();
 
     /**
      * Public constructor for GoBackend.
@@ -124,10 +128,10 @@ public final class GoBackend implements Backend {
     public Statistics getStatistics(final Tunnel tunnel) {
         final Statistics stats = new Statistics();
         if (tunnel != currentTunnel || currentTunnelHandle == -1)
-            return stats;
+            return applyLastServerPins(stats);
         final String config = wgGetConfig(currentTunnelHandle);
         if (config == null)
-            return stats;
+            return applyLastServerPins(stats);
         Key key = null;
         long rx = 0;
         long tx = 0;
@@ -189,7 +193,24 @@ public final class GoBackend implements Backend {
                 stats.setDirectUdp(entry.getKey(), true);
             else if (path == TlsProxyClient.ActivePath.TLS)
                 stats.setDirectUdp(entry.getKey(), false);
+            final String pin = entry.getValue().getServerPin();
+            if (pin != null)
+                lastServerPins.put(entry.getKey(), pin);
         }
+        return applyLastServerPins(stats);
+    }
+
+    /**
+     * Copies every pin observed this session into the given statistics, including peers whose TLS
+     * clients have already been closed, so the details screen can still display (and copy) the
+     * last connected pin after the tunnel is brought down.
+     *
+     * @param stats the statistics to populate
+     * @return the same {@code stats} instance, for convenient {@code return} statements
+     */
+    private Statistics applyLastServerPins(final Statistics stats) {
+        for (final Map.Entry<Key, String> entry : lastServerPins.entrySet())
+            stats.setServerPin(entry.getKey(), entry.getValue());
         return stats;
     }
 

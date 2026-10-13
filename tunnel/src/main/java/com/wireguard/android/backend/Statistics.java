@@ -21,7 +21,7 @@ import androidx.annotation.Nullable;
  */
 @NonNullForAll
 public class Statistics {
-    public record PeerStats(long rxBytes, long txBytes, long latestHandshakeEpochMillis, @Nullable Boolean directUdp) { }
+    public record PeerStats(long rxBytes, long txBytes, long latestHandshakeEpochMillis, @Nullable Boolean directUdp, @Nullable String serverPin) { }
     private final Map<Key, PeerStats> stats = new HashMap<>();
     private long lastTouched = SystemClock.elapsedRealtime();
 
@@ -40,7 +40,7 @@ public class Statistics {
      *                          referenced by the provided {@link Key}. The value is in epoch milliseconds.
      */
     void add(final Key key, final long rxBytes, final long txBytes, final long latestHandshake) {
-        stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake, null));
+        stats.put(key, new PeerStats(rxBytes, txBytes, latestHandshake, null, null));
         lastTouched = SystemClock.elapsedRealtime();
     }
 
@@ -55,10 +55,28 @@ public class Statistics {
     void setDirectUdp(final Key key, final boolean directUdp) {
         final PeerStats existing = stats.get(key);
         if (existing == null)
-            stats.put(key, new PeerStats(0L, 0L, 0L, directUdp));
+            stats.put(key, new PeerStats(0L, 0L, 0L, directUdp, null));
         else
             stats.put(key, new PeerStats(existing.rxBytes(), existing.txBytes(),
-                    existing.latestHandshakeEpochMillis(), directUdp));
+                    existing.latestHandshakeEpochMillis(), directUdp, existing.serverPin()));
+        lastTouched = SystemClock.elapsedRealtime();
+    }
+
+    /**
+     * Records the SHA-256 SPKI pin observed on the peer's most recent successful TLS proxy
+     * handshake. Kept separate from {@link #setDirectUdp} so each can be updated without clearing
+     * the other. Only meaningful for peers relayed over a TLS proxy.
+     *
+     * @param key       A WireGuard public key bound to a particular peer
+     * @param serverPin The {@code sha256//...} pin presented by the proxy server
+     */
+    void setServerPin(final Key key, final String serverPin) {
+        final PeerStats existing = stats.get(key);
+        if (existing == null)
+            stats.put(key, new PeerStats(0L, 0L, 0L, null, serverPin));
+        else
+            stats.put(key, new PeerStats(existing.rxBytes(), existing.txBytes(),
+                    existing.latestHandshakeEpochMillis(), existing.directUdp(), serverPin));
         lastTouched = SystemClock.elapsedRealtime();
     }
 

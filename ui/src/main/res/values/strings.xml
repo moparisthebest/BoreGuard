@@ -186,6 +186,7 @@
     <string name="proxied_tunnel">Send through a TLS proxy</string>
     <string name="proxy_pinned_pubkey">Pinned server key</string>
     <string name="proxy_pinned_pubkey_hint">sha256//…</string>
+    <string name="last_key_pin">Last connected key pin</string>
     <string name="proxy_server">TLS proxy server</string>
     <string name="proxy_server_hint">proxy.example.com:443</string>
     <string name="proxy_tls_hostname">TLS hostname</string>

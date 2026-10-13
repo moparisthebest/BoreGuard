@@ -87,6 +87,11 @@ public final class TlsProxyClient implements Closeable {
 
     @Nullable private volatile DatagramSocket directSocket;
 
+    // The SHA-256 SPKI pin of the server certificate seen on the most recent successful TLS
+    // handshake, or null until the proxy has been connected to. Kept across reconnects so the UI
+    // can show (and the user can copy) the pin even when no pinned key is configured.
+    @Nullable private volatile String serverPin;
+
     /**
      * Creates a new wireguard-proxy client: binds the local UDP relay. The TLS connection to
      * the proxy server is established lazily on the first WireGuard UDP packet and will be
@@ -217,6 +222,19 @@ public final class TlsProxyClient implements Closeable {
      */
     public ActivePath getActivePath() {
         return activePath;
+    }
+
+    /**
+     * Returns the {@code sha256//...} pin of the certificate presented by the proxy server on the
+     * most recent successful TLS handshake. Remains available across reconnects, so it can be
+     * shown (and copied) even when no pinned key is configured.
+     *
+     * @return the observed server certificate pin, or {@code null} if the proxy has not been
+     *         connected to yet
+     */
+    @Nullable
+    public String getServerPin() {
+        return serverPin;
     }
 
     /**
@@ -686,7 +704,7 @@ public final class TlsProxyClient implements Closeable {
         }
     }
 
-    private static void verifyPinnedPubkeys(final SSLSocket secureSocket, @Nullable final String pinnedPubkeys)
+    private void verifyPinnedPubkeys(final SSLSocket secureSocket, @Nullable final String pinnedPubkeys)
             throws GeneralSecurityException, IOException {
         final List<String> pins = new ArrayList<>();
         if (pinnedPubkeys != null)
@@ -699,6 +717,7 @@ public final class TlsProxyClient implements Closeable {
         final byte[] spki = ((X509Certificate) certificates[0]).getPublicKey().getEncoded();
         final byte[] digest = MessageDigest.getInstance("SHA-256").digest(spki);
         final String actualPin = "sha256//" + Base64.encodeToString(digest, Base64.NO_WRAP);
+        serverPin = actualPin;
         if (pins.isEmpty()) {
             Log.i(TAG, "Pinning disabled; accepting certificate with pin " + actualPin);
             return;

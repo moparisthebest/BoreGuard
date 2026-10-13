@@ -146,6 +146,17 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
                     peer.transportLabel.visibility = View.GONE
                     peer.transportText.visibility = View.GONE
                 }
+                // Show the certificate pin the proxy server presented on the last successful TLS
+                // handshake, so the user can copy it and set it as the configured pinned key.
+                val serverPin = peerStats?.serverPin
+                if (peer.item!!.isProxiedTunnel && !serverPin.isNullOrEmpty()) {
+                    peer.serverPinText.text = serverPin
+                    peer.serverPinLabel.visibility = View.VISIBLE
+                    peer.serverPinText.visibility = View.VISIBLE
+                } else {
+                    peer.serverPinLabel.visibility = View.GONE
+                    peer.serverPinText.visibility = View.GONE
+                }
             }
         } catch (e: Throwable) {
             for (i in 0 until binding.peersLayout.childCount) {
@@ -157,6 +168,8 @@ class TunnelDetailFragment : BaseFragment(), MenuProvider {
                 peer.latestHandshakeText.visibility = View.GONE
                 peer.transportLabel.visibility = View.GONE
                 peer.transportText.visibility = View.GONE
+                peer.serverPinLabel.visibility = View.GONE
+                peer.serverPinText.visibility = View.GONE
             }
         }
     }
