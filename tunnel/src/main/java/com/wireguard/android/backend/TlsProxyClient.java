@@ -68,7 +68,11 @@ public final class TlsProxyClient implements Closeable {
     @Nullable private final InetSocketAddress directAddress;
 
     private final DatagramSocket udpSocket;
-    private volatile Socket tlsSocket;
+    // The established TLS connection: the socket plus its once-resolved, cached streams, published
+    // as a single immutable object. Holding them together means the relay hot paths read one
+    // volatile and use a ready stream, instead of re-reading the socket and calling its
+    // synchronized getInputStream()/getOutputStream() on every packet.
+    @Nullable private volatile TlsConnection tlsConnection;
     private volatile Thread tlsToUdpThread;
     // The TLS connection currently being established; closed to abort it when UDP wins the race.
     @Nullable private volatile Socket connectingSocket;
@@ -119,7 +123,7 @@ public final class TlsProxyClient implements Closeable {
         this.server = server;
         this.tlsHostname = tlsHostname;
         this.pinnedPubkeys = pinnedPubkeys;
-        this.tlsSocket = null;
+        this.tlsConnection = null;
         this.tlsToUdpThread = null;
         if (directEndpoint == null) {
             directAddress = null;
@@ -162,19 +166,17 @@ public final class TlsProxyClient implements Closeable {
     }
 
     private void closeTlsInternal() {
-        final Socket s = tlsSocket;
-        tlsSocket = null;
-        final Socket c = connectingSocket;
+        final TlsConnection connection = tlsConnection;
+        tlsConnection = null;
+        final Socket connecting = connectingSocket;
         connectingSocket = null;
-        if (s != null) {
+        if (connection != null)
+            connection.close();
+        // An in-flight connection is normally a distinct socket; compare against the established
+        // one so the same socket is never closed twice.
+        if (connecting != null && (connection == null || connecting != connection.socket)) {
             try {
-                s.close();
-            } catch (final IOException ignored) {
-            }
-        }
-        if (c != null && c != s) {
-            try {
-                c.close();
+                connecting.close();
             } catch (final IOException ignored) {
             }
         }
@@ -248,13 +250,14 @@ public final class TlsProxyClient implements Closeable {
     }
 
     // Only ever called from the relay thread, so no locking is needed here; the state it touches
-    // (tlsSocket, connectingSocket, closed) is volatile and shared with the reader/abort threads.
-    private void ensureConnected() throws IOException {
+    // (tlsConnection, connectingSocket, closed) is volatile and shared with the reader/abort threads.
+    @Nullable
+    private TlsConnection ensureConnected() throws IOException {
         if (closed.get())
             throw new IOException("relay closed");
-        final Socket existing = tlsSocket;
+        final TlsConnection existing = tlsConnection;
         if (existing != null && !existing.isClosed())
-            return;
+            return existing;
         Log.i(TAG, "Connecting to TLS proxy " + server
                 + (tlsHostname != null && !tlsHostname.trim().isEmpty() ? " (SNI " + tlsHostname.trim() + ')' : ""));
         final Socket rawSocket = new Socket();
@@ -296,10 +299,15 @@ public final class TlsProxyClient implements Closeable {
             // the connection was in flight; discard the TLS connection in that case.
             if (secureSocket.isClosed()) {
                 Log.i(TAG, "Discarding TLS connection to " + server + "; direct UDP answered first");
-                return;
+                return null;
             }
-            tlsSocket = secureSocket;
+            // Resolve and cache the socket's streams here, on the connect path: the relay hot paths
+            // then never call SSLSocket.getInputStream()/getOutputStream(), which are synchronized
+            // in the platform implementation.
+            final TlsConnection connection = new TlsConnection(secureSocket);
+            tlsConnection = connection;
             startTlsToUdpThread();
+            return connection;
         } catch (final Exception e) {
             Log.e(TAG, "Failed to connect to TLS proxy " + server + ": " + e);
             connectingSocket = null;
@@ -307,7 +315,7 @@ public final class TlsProxyClient implements Closeable {
                 rawSocket.close();
             } catch (final IOException ignored) {
             }
-            tlsSocket = null;
+            tlsConnection = null;
             if (e instanceof IOException)
                 throw (IOException) e;
             if (e instanceof GeneralSecurityException)
@@ -375,12 +383,12 @@ public final class TlsProxyClient implements Closeable {
         final byte[] frame = new byte[2 + MAX_FRAME_SIZE];
         // Reused for every datagram forwarded to WireGuard, so the receive path allocates nothing.
         final DatagramPacket forwardPacket = new DatagramPacket(frame, 2, 0);
-        Socket current = tlsSocket;
+        final TlsConnection current = tlsConnection;
         if (current == null || current.isClosed())
             return;
         try {
-            final InputStream input = current.getInputStream();
-            while (!closed.get() && current == tlsSocket && !current.isClosed()) {
+            final InputStream input = current.in;
+            while (!closed.get() && current == tlsConnection && !current.isClosed()) {
                 if (!readFully(input, frame, 0, 2)) {
                     if (!closed.get())
                         Log.w(TAG, "TLS proxy closed the connection (EOF at frame header)");
@@ -414,7 +422,7 @@ public final class TlsProxyClient implements Closeable {
             if (!closed.get())
                 Log.w(TAG, "TLS read failed: " + e);
         }
-        if (!closed.get() && current == tlsSocket) {
+        if (!closed.get() && current == tlsConnection) {
             Log.i(TAG, "TLS connection lost; will reconnect on next UDP packet");
             closeTlsInternal();
         }
@@ -433,7 +441,7 @@ public final class TlsProxyClient implements Closeable {
         final boolean isInitiation = length > 0 && frame[2] == WG_TYPE_HANDSHAKE_INITIATION;
         if (isInitiation)
             raceOpen.set(true);
-        final Socket tls = tlsSocket;
+        final TlsConnection tls = tlsConnection;
         // Direct UDP leg first: it does not block, so nothing queues behind a TLS setup. While
         // TLS is the winning path, data packets skip the direct send; if the TLS connection died,
         // they go direct too and reconnect TLS below.
@@ -441,7 +449,7 @@ public final class TlsProxyClient implements Closeable {
             sendDirect(directPacket, length);
         if (tls != null) {
             try {
-                writeFrame(frame, length);
+                writeFrame(tls, frame, length);
                 if (TRACE_LOGGING) {
                     Log.d(TAG, "WireGuard -> TLS: " + length + " B to " + server
                             + " (" + wgMessageType(frame, 2) + ") sha1=" + sha1Base64(frame, 2, length));
@@ -462,15 +470,18 @@ public final class TlsProxyClient implements Closeable {
 
     /** Sends a datagram over TLS, connecting first if needed; failures are logged and dropped. */
     private void sendOverTls(final byte[] frame, final int length) {
+        final TlsConnection connection;
         try {
-            ensureConnected();
+            connection = ensureConnected();
         } catch (final IOException e) {
             if (!closed.get())
                 Log.w(TAG, "TLS connect failed: " + e);
             return;
         }
+        if (connection == null)
+            return;
         try {
-            writeFrame(frame, length);
+            writeFrame(connection, frame, length);
         } catch (final IOException e) {
             if (!closed.get()) {
                 Log.w(TAG, "TLS write failed: " + e);
@@ -663,22 +674,52 @@ public final class TlsProxyClient implements Closeable {
         return true;
     }
 
-    private void writeFrame(final byte[] frame, final int length) throws IOException {
+    private void writeFrame(final TlsConnection connection, final byte[] frame, final int length)
+            throws IOException {
         if (length == 0 || length > MAX_FRAME_SIZE) {
             Log.w(TAG, "Not sending frame of invalid length " + length + " to proxy"
                     + " sha1=" + sha1Base64(frame, 2, length));
             return;
         }
-        final Socket s = tlsSocket;
-        if (s == null || s.isClosed())
-            throw new IOException("TLS not connected");
         // The payload sits at frame[2..] with the first two bytes reserved for the length prefix,
-        // so the whole frame goes out in a single write instead of three separate ones.
+        // so the whole frame goes out in a single write instead of three separate ones. The stream
+        // is cached on the connection, so no per-packet getOutputStream() is needed.
         frame[0] = (byte) (length >>> 8 & 0xff);
         frame[1] = (byte) (length & 0xff);
-        final OutputStream output = s.getOutputStream();
+        final OutputStream output = connection.out;
         output.write(frame, 0, length + 2);
         output.flush();
+    }
+
+    /**
+     * An established TLS connection to the proxy: the socket together with its input and output
+     * streams, resolved once when the connection is established. The instance is immutable and is
+     * published through a single volatile field, so the relay threads treat the whole connection as
+     * one unit — they never observe a socket whose streams are still being resolved, and a
+     * connection is only ever swapped wholesale, never mutated in place. It also keeps the
+     * synchronized {@code getInputStream()}/{@code getOutputStream()} calls off the hot paths.
+     */
+    private static final class TlsConnection {
+        final SSLSocket socket;
+        final InputStream in;
+        final OutputStream out;
+
+        TlsConnection(final SSLSocket socket) throws IOException {
+            this.socket = socket;
+            this.in = socket.getInputStream();
+            this.out = socket.getOutputStream();
+        }
+
+        boolean isClosed() {
+            return socket.isClosed();
+        }
+
+        void close() {
+            try {
+                socket.close();
+            } catch (final IOException ignored) {
+            }
+        }
     }
 
     /** Names the WireGuard message type identified by the first byte of a datagram. */
