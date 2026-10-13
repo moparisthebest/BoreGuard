@@ -25,6 +25,7 @@ import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketException;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -57,6 +58,13 @@ public final class TlsProxyClient implements Closeable {
      */
     private static final boolean TRACE_LOGGING = BuildConfig.TRACE_LOGGING;
     private static final int MAX_FRAME_SIZE = 2048;
+    // Send/receive buffer size for the UDP relay and direct sockets, mirroring wireguard-go's
+    // socketBufferSize of 7 MiB (chosen there as the largest value a stock configuration accepts).
+    // The kernel silently clamps the request to net.core.rmem_max/wmem_max doubling what it stores,
+    // so this is a best-effort upper bound, not a guarantee. wireguard-go additionally uses the
+    // SO_RCVBUFFORCE/SO_SNDBUFFORCE variants to exceed those limits, but those need CAP_NET_ADMIN,
+    // which an Android app never holds, so the plain options are the effective ceiling here.
+    private static final int SOCKET_BUFFER_SIZE = 7 << 20;
     private static final int CONNECT_TIMEOUT_MILLIS = 10000;
     private static final byte WG_TYPE_HANDSHAKE_INITIATION = 1;
     private static final byte WG_TYPE_HANDSHAKE_RESPONSE = 2;
@@ -140,6 +148,7 @@ public final class TlsProxyClient implements Closeable {
         // the IPv6 ::1, but the relay endpoint handed to WireGuard is the IPv4 127.0.0.1, and an
         // IPv6-only socket never receives datagrams addressed to 127.0.0.1.
         udpSocket = new DatagramSocket(null);
+        setSocketBuffers(udpSocket);
         udpSocket.bind(new InetSocketAddress(InetAddress.getByAddress(new byte[]{127, 0, 0, 1}), 0));
         if (!vpnService.protect(udpSocket))
             Log.w(TAG, "VpnService.protect() refused the UDP relay socket; its traffic may be routed through the VPN tunnel");
@@ -532,6 +541,21 @@ public final class TlsProxyClient implements Closeable {
      * changes, which is the same reason WireGuard's own UDP socket is created once, protected
      * once, and never recreated.
      */
+    /**
+     * Grows a UDP socket's send and receive buffers, mirroring wireguard-go's 7 MiB socket buffer
+     * sizing. Must be called after construction but before {@link DatagramSocket#bind} so the
+     * kernel applies it while the socket is still unbound; a failure only costs extra drops under
+     * burst, never correctness, so it is logged and ignored.
+     */
+    private static void setSocketBuffers(final DatagramSocket socket) {
+        try {
+            socket.setReceiveBufferSize(SOCKET_BUFFER_SIZE);
+            socket.setSendBufferSize(SOCKET_BUFFER_SIZE);
+        } catch (final SocketException e) {
+            Log.w(TAG, "Could not enlarge UDP socket buffers to " + SOCKET_BUFFER_SIZE + " bytes: " + e);
+        }
+    }
+
     private DatagramSocket ensureDirectSocket() throws IOException {
         // Fast path for the hot threads: only read the existing socket. The lock is taken only
         // when a socket must actually be created (and by closeDirectSocket on shutdown).
@@ -544,6 +568,7 @@ public final class TlsProxyClient implements Closeable {
             if (directSocket != null)
                 return directSocket;
             final DatagramSocket socket = new DatagramSocket(null);
+            setSocketBuffers(socket);
             // Bind to the wildcard address of the endpoint's address family, mirroring the explicit
             // family of the relay socket so the source address can never drift between families.
             final byte[] wildcard = directAddress.getAddress() instanceof Inet4Address ? new byte[4] : new byte[16];
