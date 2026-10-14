@@ -27,6 +27,15 @@ endif
 
 export CC_$(RUST_TARGET_ENV) := $(CC) $(CLANG_FLAGS)
 export CFLAGS_$(RUST_TARGET_ENV) := $(RUST_CFLAGS)
+
+# rustc embeds absolute source paths in the object code (panic locations),
+# even in stripped release builds. Remap the checkout root and the cargo home
+# to fixed prefixes so the library is byte-identical no matter where the
+# tree or the cargo registry lives.
+REPO_ROOT := $(abspath $(CURDIR)/../../..)
+CARGO_HOME_DIR := $(or $(CARGO_HOME),$(HOME)/.cargo)
+RUST_REMAP := --remap-path-prefix=$(REPO_ROOT)=/wireguard-android \
+              --remap-path-prefix=$(CARGO_HOME_DIR)=/cargo
 # llvm-ar does not take --target; plain archiving of relocatable objects is
 # the same for all Android ABIs.
 export AR_$(RUST_TARGET_ENV) := $(CMAKE_AR)
@@ -75,7 +84,7 @@ $(STATIC_LIB): $(wildcard src/*.rs Cargo.toml Cargo.lock) \
       ../boringtun/src/device/*.rs ../boringtun/src/noise/*.rs \
       ../boringtun/src/sleepyinstant/*.rs) \
     $(BUILDDIR)/$(RUST_TARGET).ready
-	CARGO_TARGET_DIR=$(BUILDDIR) cargo build --release --lib --target $(RUST_TARGET)
+	CARGO_TARGET_DIR=$(BUILDDIR) RUSTFLAGS="$(RUST_REMAP)" cargo build --release --lib --target $(RUST_TARGET)
 
 $(DESTDIR)/libwg-boringtun.so: $(STATIC_LIB)
 	mkdir -p "$(DESTDIR)"
