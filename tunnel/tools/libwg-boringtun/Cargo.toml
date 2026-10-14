@@ -12,6 +12,7 @@ crate-type = ["staticlib"]
 [dependencies]
 boringtun = { path = "../boringtun", default-features = false, features = ["device"] }
 hex = "0.4"
+jni = "0.22"
 libc = "0.2"
 parking_lot = "0.12"
 tracing = "0.1"

@@ -8,7 +8,6 @@
 //! [`com.wireguard.android.backend.RustBackend`] class.
 
 use std::collections::HashMap;
-use std::ffi::CStr;
 use std::net::{IpAddr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -16,7 +15,10 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use boringtun::device::bt_config::{BtConfig, BtPeer};
 use boringtun::device::peer::AllowedIP;
 use boringtun::device::{DeviceConfig, DeviceHandle};
-use libc::{c_char, c_void};
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::{jint, jstring};
+use jni::{EnvUnowned, Outcome};
+use libc::c_char;
 use parking_lot::Mutex;
 use tracing::{
     field::Visit,
@@ -46,7 +48,7 @@ mod logcat {
     }
 
     pub fn log(prio: i32, msg: &str) {
-        let tag = CStr::from_bytes_with_nul(b"WireGuard/BoringTun\0").unwrap();
+        let tag = std::ffi::CString::new(TAG).unwrap();
         // __android_log_write writes at most up to the first NUL.
         let msg_c = match msg.find('\0') {
             None => std::ffi::CString::new(msg).unwrap(),
@@ -134,39 +136,12 @@ fn install_logcat_subscriber() {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal JNI FFI (the subset of the JNI 1.6 vtable we need)
+// JNI exports (bound to the RustBackend class)
+//
+// JNI access goes through the `jni` crate's typed bindings (Env::get_string,
+// Env::new_string, ...), which resolve the runtime vtable for us — no raw
+// vtable pointers are handled here.
 // ---------------------------------------------------------------------------
-
-#[repr(C)]
-pub struct JNIEnv {
-    pub vtable: *const *const c_void,
-}
-
-pub type JNIEnvPtr = *mut JNIEnv;
-pub type JString = *mut c_void;
-pub type JClass = *mut c_void;
-pub type JInt = i32;
-
-/// GetStringUTFChars
-unsafe fn get_string_utf_chars(env: JNIEnvPtr, s: JString) -> *const c_char {
-    type F = unsafe extern "C" fn(JNIEnvPtr, JString, *mut bool) -> *const c_char;
-    let f: F = std::mem::transmute(*((*env).vtable).add(164));
-    f(env, s, &mut false)
-}
-
-/// ReleaseStringUTFChars
-unsafe fn release_string_utf_chars(env: JNIEnvPtr, s: JString, chars: *const c_char) {
-    type F = unsafe extern "C" fn(JNIEnvPtr, JString, *const c_char);
-    let f: F = std::mem::transmute(*((*env).vtable).add(166));
-    f(env, s, chars)
-}
-
-/// NewStringUTF
-unsafe fn new_string_utf(env: JNIEnvPtr, chars: *const c_char) -> JString {
-    type F = unsafe extern "C" fn(JNIEnvPtr, *const c_char) -> JString;
-    let f: F = std::mem::transmute(*((*env).vtable).add(232));
-    f(env, chars)
-}
 
 fn panic_to_message(panic: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = panic.downcast_ref::<String>() {
@@ -424,45 +399,48 @@ fn commit_peer(peers: &mut Vec<BtPeer>, peer: BtPeer) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "C" fn JNI_OnLoad(_vm: *mut c_void, _reserved: *mut c_void) -> JInt {
+pub extern "system" fn JNI_OnLoad<'local>(_vm: jni::sys::JavaVM, _reserved: JObject<'local>) -> jint {
     install_logcat_subscriber();
     // JNI_VERSION_1_6
-    0x0001_0006
+    jni::sys::JNI_VERSION_1_6
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgTurnOn(
-    env: JNIEnvPtr,
-    _class: JClass,
-    ifname: JString,
-    tun_fd: JInt,
-    settings: JString,
-) -> JInt {
-    std::panic::catch_unwind(AssertUnwindSafe(move || {
-        unsafe {
-            let ifname_ptr = get_string_utf_chars(env, ifname);
-            let settings_ptr = get_string_utf_chars(env, settings);
-            let ifname_str = CStr::from_ptr(ifname_ptr).to_string_lossy().into_owned();
-            let settings_str = CStr::from_ptr(settings_ptr).to_string_lossy().into_owned();
-            release_string_utf_chars(env, ifname, ifname_ptr);
-            release_string_utf_chars(env, settings, settings_ptr);
-            turn_on(&ifname_str, tun_fd, &settings_str)
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTurnOn<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    ifname: JString<'local>,
+    tun_fd: jint,
+    settings: JString<'local>,
+) -> jint {
+    match env
+        .with_env(|env| -> jni::errors::Result<jint> {
+            let name = ifname.mutf8_chars(env)?.to_string();
+            let settings = settings.mutf8_chars(env)?.to_string();
+            Ok(turn_on(&name, tun_fd, &settings))
+        })
+        .into_outcome()
+    {
+        Outcome::Ok(handle) => handle,
+        Outcome::Err(e) => {
+            logcat::log(logcat::LOG_ERROR, &format!("wgTurnOn: {e}"));
+            -1
         }
-    }))
-    .unwrap_or_else(|p| {
-        logcat::log(
-            logcat::LOG_ERROR,
-            &format!("wgTurnOn panicked: {}", panic_to_message(p)),
-        );
-        -1
-    })
+        Outcome::Panic(p) => {
+            logcat::log(
+                logcat::LOG_ERROR,
+                &format!("wgTurnOn panicked: {}", panic_to_message(p)),
+            );
+            -1
+        }
+    }
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgTurnOff(
-    _env: JNIEnvPtr,
-    _class: JClass,
-    handle: JInt,
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTurnOff<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
 ) {
     if let Err(p) = std::panic::catch_unwind(AssertUnwindSafe(|| turn_off(handle))) {
         logcat::log(
@@ -473,50 +451,81 @@ pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgTurnOff(
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgGetSocketV4(
-    _env: JNIEnvPtr,
-    _class: JClass,
-    handle: JInt,
-) -> JInt {
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgGetSocketV4<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+) -> jint {
     std::panic::catch_unwind(AssertUnwindSafe(|| get_socket_fd(handle, false)))
         .unwrap_or(-1)
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgGetSocketV6(
-    _env: JNIEnvPtr,
-    _class: JClass,
-    handle: JInt,
-) -> JInt {
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgGetSocketV6<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+) -> jint {
     std::panic::catch_unwind(AssertUnwindSafe(|| get_socket_fd(handle, true)))
         .unwrap_or(-1)
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgGetConfig(
-    env: JNIEnvPtr,
-    _class: JClass,
-    handle: JInt,
-) -> JString {
-    let config = std::panic::catch_unwind(AssertUnwindSafe(|| get_config_string(handle)))
-        .unwrap_or(None);
-    match config {
-        Some(config) => {
-            // The string is generated by us and never contains a NUL.
-            let c = std::ffi::CString::new(config).expect("no NUL in config string");
-            unsafe { new_string_utf(env, c.as_ptr()) }
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgGetConfig<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+) -> jstring {
+    let Some(config) = std::panic::catch_unwind(AssertUnwindSafe(|| get_config_string(handle)))
+        .unwrap_or(None)
+    else {
+        return std::ptr::null_mut();
+    };
+    match env
+        .with_env(|env| -> jni::errors::Result<jstring> {
+            Ok(env.new_string(&config)?.into_raw())
+        })
+        .into_outcome()
+    {
+        Outcome::Ok(js) => js,
+        Outcome::Err(e) => {
+            logcat::log(logcat::LOG_ERROR, &format!("wgGetConfig: {e}"));
+            std::ptr::null_mut()
         }
-        None => std::ptr::null_mut(),
+        Outcome::Panic(p) => {
+            logcat::log(
+                logcat::LOG_ERROR,
+                &format!("wgGetConfig panicked: {}", panic_to_message(p)),
+            );
+            std::ptr::null_mut()
+        }
     }
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgVersion(
-    env: JNIEnvPtr,
-    _class: JClass,
-) -> JString {
-    let v = std::ffi::CString::new(BORINGTUN_VERSION).unwrap();
-    unsafe { new_string_utf(env, v.as_ptr()) }
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgVersion<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    match env
+        .with_env(|env| -> jni::errors::Result<jstring> {
+            Ok(env.new_string(BORINGTUN_VERSION)?.into_raw())
+        })
+        .into_outcome()
+    {
+        Outcome::Ok(js) => js,
+        Outcome::Err(e) => {
+            logcat::log(logcat::LOG_ERROR, &format!("wgVersion: {e}"));
+            std::ptr::null_mut()
+        }
+        Outcome::Panic(p) => {
+            logcat::log(
+                logcat::LOG_ERROR,
+                &format!("wgVersion panicked: {}", panic_to_message(p)),
+            );
+            std::ptr::null_mut()
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
