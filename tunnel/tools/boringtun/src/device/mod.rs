@@ -246,9 +246,18 @@ impl DeviceHandle {
                 writeln!(out, "allowed_ip={}/{}", ip, cidr).unwrap();
             }
 
+            // The app expects the last handshake time as an epoch timestamp
+            // (seconds + nanosecond remainder), matching wireguard-go's
+            // lastHandshakeNano. Convert the elapsed duration to one.
             if let Some(time) = p.time_since_last_handshake() {
-                writeln!(out, "last_handshake_time_sec={}", time.as_secs()).unwrap();
-                writeln!(out, "last_handshake_time_nsec={}", time.subsec_nanos()).unwrap();
+                if let Some(ts) = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .and_then(|now| now.checked_sub(time))
+                {
+                    writeln!(out, "last_handshake_time_sec={}", ts.as_secs()).unwrap();
+                    writeln!(out, "last_handshake_time_nsec={}", ts.subsec_nanos()).unwrap();
+                }
             }
 
             let (_, tx_bytes, rx_bytes, ..) = p.tunnel.stats();
