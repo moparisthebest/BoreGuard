@@ -5,6 +5,9 @@
 BUILDDIR ?= $(CURDIR)/build
 DESTDIR ?= $(CURDIR)/out
 
+# Keep this the first target in the file so it stays the default goal.
+default: $(DESTDIR)/libwg-boringtun.so
+
 RUST_TARGET_MAP_arm := armv7-linux-androideabi
 RUST_TARGET_MAP_arm64 := aarch64-linux-android
 RUST_TARGET_MAP_x86 := i686-linux-android
@@ -28,21 +31,36 @@ endif
 export CC_$(RUST_TARGET_ENV) := $(CC) $(CLANG_FLAGS)
 export CFLAGS_$(RUST_TARGET_ENV) := $(RUST_CFLAGS)
 
-# rustc embeds absolute source paths in the object code (panic locations),
-# even in stripped release builds. Remap the checkout root and the cargo home
-# to fixed prefixes so the library is byte-identical no matter where the
-# tree or the cargo registry lives.
-REPO_ROOT := $(abspath $(CURDIR)/../../..)
-CARGO_HOME_DIR := $(or $(CARGO_HOME),$(HOME)/.cargo)
-RUST_REMAP := --remap-path-prefix=$(REPO_ROOT)=/wireguard-android \
-              --remap-path-prefix=$(CARGO_HOME_DIR)=/cargo
+# Reproducibility: rustc hashes each crate's build inputs (source paths and
+# RUSTFLAGS among them) into a per-crate metadata hash, and that hash feeds
+# the codegen unit partitioning, so two checkouts at different paths produce
+# different code even with identical sources, flags, and toolchain. Build
+# from a fixed canonical directory and remap the cargo registry, so the
+# metadata hash - and thus the library - is byte-identical no matter where
+# the tree is checked out.
+CANON := /tmp/wg-boringtun-$(ANDROID_ARCH_NAME)
+# Recursive on purpose: in the hermetic branch below, CARGO_HOME is set after
+# this point and the remap must follow it.
+CARGO_HOME_DIR = $(or $(CARGO_HOME),$(HOME)/.cargo)
+RUST_REMAP = --remap-path-prefix=$(CARGO_HOME_DIR)=/cargo
+
+# Refresh the canonical sources on every build. tar preserves mtimes, so
+# cargo's own freshness checks keep working across builds.
+.PHONY: FORCE
+FORCE:
+$(CANON)/.sync: FORCE
+	rm -rf "$(CANON)/tools"
+	mkdir -p "$(CANON)/tools"
+	tar -C "$(CURDIR)/.." \
+		--exclude=boringtun/target --exclude=boringtun/Cargo.lock \
+		--exclude=libwg-boringtun/build --exclude=libwg-boringtun/target \
+		-cf - boringtun libwg-boringtun | tar -C "$(CANON)/tools" -xf -
+
 # llvm-ar does not take --target; plain archiving of relocatable objects is
 # the same for all Android ABIs.
 export AR_$(RUST_TARGET_ENV) := $(CMAKE_AR)
 
-STATIC_LIB := $(BUILDDIR)/$(RUST_TARGET)/release/liblibwg_boringtun.a
-
-default: $(DESTDIR)/libwg-boringtun.so
+STATIC_LIB := $(CANON)/$(RUST_TARGET)/release/liblibwg_boringtun.a
 
 # Use the system Rust toolchain if one is available; otherwise install a
 # hermetic one into the Gradle user home, like the Go toolchain used to be.
@@ -83,8 +101,8 @@ $(STATIC_LIB): $(wildcard src/*.rs Cargo.toml Cargo.lock) \
     $(wildcard ../boringtun/Cargo.toml ../boringtun/src/lib.rs \
       ../boringtun/src/device/*.rs ../boringtun/src/noise/*.rs \
       ../boringtun/src/sleepyinstant/*.rs) \
-    $(BUILDDIR)/$(RUST_TARGET).ready
-	CARGO_TARGET_DIR=$(BUILDDIR) RUSTFLAGS="$(RUST_REMAP)" cargo build --release --lib --target $(RUST_TARGET)
+    $(BUILDDIR)/$(RUST_TARGET).ready $(CANON)/.sync
+	CARGO_TARGET_DIR=$(CANON) RUSTFLAGS="$(RUST_REMAP)" cargo build --release --lib --target $(RUST_TARGET)
 
 $(DESTDIR)/libwg-boringtun.so: $(STATIC_LIB)
 	mkdir -p "$(DESTDIR)"
