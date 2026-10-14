@@ -102,7 +102,8 @@ $(STATIC_LIB): $(wildcard src/*.rs Cargo.toml Cargo.lock) \
       ../boringtun/src/device/*.rs ../boringtun/src/noise/*.rs \
       ../boringtun/src/sleepyinstant/*.rs) \
     $(BUILDDIR)/$(RUST_TARGET).ready $(CANON)/.sync
-	CARGO_TARGET_DIR=$(CANON) RUSTFLAGS="$(RUST_REMAP)" cargo build --release --lib --target $(RUST_TARGET)
+	cd "$(CANON)/tools/libwg-boringtun" && \
+		CARGO_TARGET_DIR=$(CANON) RUSTFLAGS="$(RUST_REMAP)" cargo build --release --lib --target $(RUST_TARGET)
 
 $(DESTDIR)/libwg-boringtun.so: $(STATIC_LIB)
 	mkdir -p "$(DESTDIR)"
