@@ -38,7 +38,7 @@ object ErrorMessages {
         BackendException.Reason.VPN_NOT_AUTHORIZED to R.string.vpn_not_authorized_error,
         BackendException.Reason.UNABLE_TO_START_VPN to R.string.vpn_start_error,
         BackendException.Reason.TUN_CREATION_ERROR to R.string.tun_create_error,
-        BackendException.Reason.GO_ACTIVATION_ERROR_CODE to R.string.tunnel_on_error,
+        BackendException.Reason.ACTIVATION_ERROR_CODE to R.string.tunnel_on_error,
         BackendException.Reason.DNS_RESOLUTION_FAILURE to R.string.tunnel_dns_failure,
         BackendException.Reason.TLS_PROXY_ERROR to R.string.tls_proxy_error,
         BackendException.Reason.PROXY_WRONG_BACKEND to R.string.tls_proxy_wrong_backend

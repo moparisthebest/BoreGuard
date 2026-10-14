@@ -243,7 +243,7 @@
     <string name="tls_proxy_wrong_backend">The TLS proxy feature only works with the userspace backend</string>
     <string name="tunnel_rename_error">Unable to rename tunnel: %s</string>
     <string name="tunnel_rename_success">Successfully renamed tunnel to “%s”</string>
-    <string name="type_name_go_userspace">BoringTun userspace</string>
+    <string name="type_name_boringtun_userspace">BoringTun userspace</string>
     <string name="type_name_kernel_module">Kernel module</string>
     <string name="unknown_error">Unknown error</string>
     <string name="updater_avalable">An application update is available. Please update now.</string>

@@ -14,7 +14,7 @@ import com.wireguard.android.Application
 import com.wireguard.android.BuildConfig
 import com.wireguard.android.R
 import com.wireguard.android.backend.Backend
-import com.wireguard.android.backend.GoBackend
+import com.wireguard.android.backend.RustBackend
 import com.wireguard.android.backend.WgQuickBackend
 import com.wireguard.android.util.ErrorMessages
 import com.wireguard.android.util.lifecycleScope
@@ -42,7 +42,7 @@ class VersionPreference(context: Context, attrs: AttributeSet?) : Preference(con
     companion object {
         private fun getBackendPrettyName(context: Context, backend: Backend) = when (backend) {
             is WgQuickBackend -> context.getString(R.string.type_name_kernel_module)
-            is GoBackend -> context.getString(R.string.type_name_go_userspace)
+            is RustBackend -> context.getString(R.string.type_name_boringtun_userspace)
             else -> ""
         }
     }

@@ -3,10 +3,9 @@
 
 //! JNI bridge for the BoringTun-based userspace WireGuard backend.
 //!
-//! This replaces the former wireguard-go based backend. The app talks to the
-//! native library exclusively through the JNI methods exported below
-//! (same names as the old Go backend's `jni.c`), so no Java-side protocol
-//! changes are needed.
+//! The app talks to the native library exclusively through the JNI methods
+//! exported below, which are bound to the
+//! [`com.wireguard.android.backend.RustBackend`] class.
 
 use std::collections::HashMap;
 use std::ffi::CStr;
@@ -421,7 +420,7 @@ fn commit_peer(peers: &mut Vec<BtPeer>, peer: BtPeer) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// JNI exports (same method names as the old Go backend)
+// JNI exports (bound to the RustBackend class)
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
@@ -432,7 +431,7 @@ pub extern "C" fn JNI_OnLoad(_vm: *mut c_void, _reserved: *mut c_void) -> JInt {
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgTurnOn(
+pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgTurnOn(
     env: JNIEnvPtr,
     _class: JClass,
     ifname: JString,
@@ -460,7 +459,7 @@ pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgTurnOn(
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgTurnOff(
+pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgTurnOff(
     _env: JNIEnvPtr,
     _class: JClass,
     handle: JInt,
@@ -474,7 +473,7 @@ pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgTurnOff(
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgGetSocketV4(
+pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgGetSocketV4(
     _env: JNIEnvPtr,
     _class: JClass,
     handle: JInt,
@@ -484,7 +483,7 @@ pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgGetSocketV4(
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgGetSocketV6(
+pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgGetSocketV6(
     _env: JNIEnvPtr,
     _class: JClass,
     handle: JInt,
@@ -494,7 +493,7 @@ pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgGetSocketV6(
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgGetConfig(
+pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgGetConfig(
     env: JNIEnvPtr,
     _class: JClass,
     handle: JInt,
@@ -512,7 +511,7 @@ pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgGetConfig(
 }
 
 #[no_mangle]
-pub extern "C" fn Java_com_wireguard_android_backend_GoBackend_wgVersion(
+pub extern "C" fn Java_com_wireguard_android_backend_RustBackend_wgVersion(
     env: JNIEnvPtr,
     _class: JClass,
 ) -> JString {

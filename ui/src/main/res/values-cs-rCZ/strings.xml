@@ -252,7 +252,7 @@
     <string name="tunnel_dns_failure">Nelze vyřešit DNS hostname: „%s“</string>
     <string name="tunnel_rename_error">Nelze přejmenovat tunel: %s</string>
     <string name="tunnel_rename_success">Tunel byl úspěšně přejmenován na „%s“</string>
-    <string name="type_name_go_userspace">Přejít do uživatelského prostoru</string>
+    <string name="type_name_boringtun_userspace">Přejít do uživatelského prostoru</string>
     <string name="type_name_kernel_module">Modul jádra</string>
     <string name="unknown_error">Neznámá chyba</string>
     <string name="updater_avalable">Aktualizace aplikace je k dispozici. Aktualizujte nyní.</string>
