@@ -123,5 +123,7 @@ $(DESTDIR)/libwg-boringtun.so: $(STATIC_LIB)
 	mkdir -p "$(DESTDIR)"
 	# The JNI export symbols are not referenced by anything in the archive, so
 	# --whole-archive is needed to keep them (and the code behind them).
+	# -lm is required: the relay client's tokio runtime references libm
+	# (pow), and bionic keeps it out of libc's default namespace.
 	$(CC) $(CLANG_FLAGS) -shared -Wl,-soname=libwg-boringtun.so -Wl,--build-id=none \
-		-Wl,--whole-archive "$<" -Wl,--no-whole-archive -o "$@" -llog
+		-Wl,--whole-archive "$<" -Wl,--no-whole-archive -o "$@" -lm -llog
