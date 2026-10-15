@@ -44,17 +44,24 @@ CANON := /tmp/wg-boringtun-$(ANDROID_ARCH_NAME)
 CARGO_HOME_DIR = $(or $(CARGO_HOME),$(HOME)/.cargo)
 RUST_REMAP = --remap-path-prefix=$(CARGO_HOME_DIR)=/cargo
 
+# The canonical tree mirrors the checkout layout two levels up from this
+# directory, so the bridge's Cargo.toml path dependency on boringtun
+# resolves identically in the canonical tree.
+ROOT := $(CANON)/root
+
 # Refresh the canonical sources on every build. tar preserves mtimes, so
-# cargo's own freshness checks keep working across builds.
+# cargo's own freshness checks keep working across builds. wireguard-proxy
+# is fetched by cargo as a git dependency (pinned in Cargo.lock), from under
+# the remapped cargo home, so it needs no copy here.
 .PHONY: FORCE
 FORCE:
 $(CANON)/.sync: FORCE
-	rm -rf "$(CANON)/tools"
-	mkdir -p "$(CANON)/tools"
+	rm -rf "$(ROOT)"
+	mkdir -p "$(ROOT)/wireguard-android/tunnel/tools"
 	tar -C "$(CURDIR)/.." \
 		--exclude=boringtun/target --exclude=boringtun/Cargo.lock \
 		--exclude=libwg-boringtun/build --exclude=libwg-boringtun/target \
-		-cf - boringtun libwg-boringtun | tar -C "$(CANON)/tools" -xf -
+		-cf - boringtun libwg-boringtun | tar -C "$(ROOT)/wireguard-android/tunnel/tools" -xf -
 
 # llvm-ar does not take --target; plain archiving of relocatable objects is
 # the same for all Android ABIs.
@@ -102,12 +109,14 @@ $(STATIC_LIB): $(wildcard src/*.rs Cargo.toml Cargo.lock) \
       ../boringtun/src/device/*.rs ../boringtun/src/noise/*.rs \
       ../boringtun/src/sleepyinstant/*.rs) \
     $(BUILDDIR)/$(RUST_TARGET).ready $(CANON)/.sync
-	cd "$(CANON)/tools/libwg-boringtun" && \
+	cd "$(ROOT)/wireguard-android/tunnel/tools/libwg-boringtun" && \
 		CARGO_TARGET_DIR=$(CANON) RUSTFLAGS="$(RUST_REMAP)" cargo build --release --lib --target $(RUST_TARGET)
 
 $(DESTDIR)/libwg-boringtun.so: $(STATIC_LIB)
 	mkdir -p "$(DESTDIR)"
 	# The JNI export symbols are not referenced by anything in the archive, so
 	# --whole-archive is needed to keep them (and the code behind them).
+	# -lm is required: the relay client's tokio runtime references libm
+	# (pow), and bionic keeps it out of libc's default namespace.
 	$(CC) $(CLANG_FLAGS) -shared -Wl,-soname=libwg-boringtun.so -Wl,--build-id=none \
-		-Wl,--whole-archive "$<" -Wl,--no-whole-archive -o "$@" -llog
+		-Wl,--whole-archive "$<" -Wl,--no-whole-archive -o "$@" -lm -llog

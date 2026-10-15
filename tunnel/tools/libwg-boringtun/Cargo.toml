@@ -16,3 +16,8 @@ jni = "0.22"
 libc = "0.2"
 parking_lot = "0.12"
 tracing = "0.1"
+# The "try UDP first" relay client that carries proxied peers
+# (https://code.moparisthebest.com/ash/wireguard-proxy). The ring provider
+# matches the one boringtun uses, so both share a single crypto provider.
+# The exact revision is pinned in Cargo.lock.
+wireguard-proxy = { git = "https://code.moparisthebest.com/ash/wireguard-proxy.git", branch = "try-udp-first-race", default-features = false, features = ["ring"] }
