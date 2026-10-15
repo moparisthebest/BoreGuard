@@ -6,6 +6,10 @@
 //! The app talks to the native library exclusively through the JNI methods
 //! exported below, which are bound to the
 //! [`com.wireguard.android.backend.RustBackend`] class.
+//!
+//! Proxied peers are carried by the `wireguard-proxy` "try UDP first" relay
+//! client: its UDP relay socket stands in for the peer's endpoint, and it
+//! races the TLS proxy path against a direct UDP path.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -17,7 +21,8 @@ use boringtun::device::peer::AllowedIP;
 use boringtun::device::{DeviceConfig, DeviceHandle};
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jint, jstring};
-use jni::{EnvUnowned, Outcome};
+use jni::vm::JavaVM;
+use jni::{jni_sig, jni_str, Env, EnvUnowned, Outcome};
 use libc::c_char;
 use parking_lot::Mutex;
 use tracing::{
@@ -135,6 +140,14 @@ fn install_logcat_subscriber() {
     let _ = tracing::subscriber::set_global_default(LogcatSubscriber);
 }
 
+// The JavaVM, stashed in JNI_OnLoad so that relay threads can call back into
+// Java (the proxy failure callback) from their own threads.
+static VM: std::sync::OnceLock<JavaVM> = std::sync::OnceLock::new();
+
+fn vm() -> &'static JavaVM {
+    VM.get().expect("JavaVM must be stored in JNI_OnLoad")
+}
+
 // ---------------------------------------------------------------------------
 // JNI exports (bound to the RustBackend class)
 //
@@ -184,11 +197,10 @@ fn turn_on(name: &str, tun_fd: i32, settings: &str) -> i32 {
         &tun_fd.to_string(),
         DeviceConfig {
             n_threads: 4,
-            // All packets are sent from the two unconnected listener sockets,
-            // which are exempted from the VPN by VpnService.protect(). Using
-            // connected sockets (as the option suggests) would create
-            // unprotected sockets whose traffic gets routed back into the
-            // TUN interface.
+            // All packets are sent from the two unconnected listener sockets.
+            // The app's own sockets are exempted from the VPN by
+            // addDisallowedApplication, so their traffic is never routed back
+            // into the TUN interface.
             use_connected_socket: false,
             use_multi_queue: false,
         },
@@ -229,20 +241,36 @@ fn turn_off(handle: i32) {
     }
 }
 
-fn get_socket_fd(handle: i32, v6: bool) -> i32 {
-    let handles = HANDLES.lock();
-    let (fd4, fd6) = match handles.get(&handle) {
-        Some(tunnel) => tunnel.device.udp_socket_fds(),
-        None => (None, None),
-    };
-    match if v6 { fd6 } else { fd4 } {
-        Some(fd) => fd,
-        None => -1,
+fn get_config_string(handle: i32) -> Option<String> {
+    HANDLES.lock().get(&handle).map(|tunnel| tunnel.device.get_config_string())
+}
+
+// ---------------------------------------------------------------------------
+// TLS proxy handles (the wireguard-proxy "try UDP first" relay client)
+// ---------------------------------------------------------------------------
+
+static PROXIES: std::sync::LazyLock<
+    Mutex<HashMap<i32, std::sync::Arc<wireguard_proxy::race::Client>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_PROXY_HANDLE: AtomicI32 = AtomicI32::new(1);
+
+fn next_proxy_handle() -> i32 {
+    let proxies = PROXIES.lock();
+    loop {
+        let h = NEXT_PROXY_HANDLE.fetch_add(1, Ordering::Relaxed);
+        if h <= 0 || proxies.get(&h).is_some() {
+            continue;
+        }
+        return h;
     }
 }
 
-fn get_config_string(handle: i32) -> Option<String> {
-    HANDLES.lock().get(&handle).map(|tunnel| tunnel.device.get_config_string())
+fn optional_string(env: &mut Env<'_>, s: &JString<'_>) -> jni::errors::Result<Option<String>> {
+    if s.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(s.mutf8_chars(env)?.to_string()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -399,8 +427,12 @@ fn commit_peer(peers: &mut Vec<BtPeer>, peer: BtPeer) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 #[no_mangle]
-pub extern "system" fn JNI_OnLoad<'local>(_vm: jni::sys::JavaVM, _reserved: JObject<'local>) -> jint {
+pub extern "system" fn JNI_OnLoad<'local>(
+    _vm: *mut jni::sys::JavaVM,
+    _reserved: JObject<'local>,
+) -> jint {
     install_logcat_subscriber();
+    let _ = VM.set(unsafe { JavaVM::from_raw(_vm) });
     // JNI_VERSION_1_6
     jni::sys::JNI_VERSION_1_6
 }
@@ -448,26 +480,6 @@ pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTurnOff<
             &format!("wgTurnOff panicked: {}", panic_to_message(p)),
         );
     }
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgGetSocketV4<'local>(
-    _env: EnvUnowned<'local>,
-    _class: JClass<'local>,
-    handle: jint,
-) -> jint {
-    std::panic::catch_unwind(AssertUnwindSafe(|| get_socket_fd(handle, false)))
-        .unwrap_or(-1)
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgGetSocketV6<'local>(
-    _env: EnvUnowned<'local>,
-    _class: JClass<'local>,
-    handle: jint,
-) -> jint {
-    std::panic::catch_unwind(AssertUnwindSafe(|| get_socket_fd(handle, true)))
-        .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -525,6 +537,256 @@ pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgVersion<
             );
             std::ptr::null_mut()
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JNI exports for the "try UDP first" relay client (bound to the RustBackend
+// class).
+//
+// The relay is created in a stopped state and started with wgTlsProxyStart.
+// None of its sockets need VpnService.protect(): the app's own package is
+// excluded from the tunnel (addDisallowedApplication), so its traffic is
+// never routed back into the TUN interface.
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTlsProxyCreate<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    server_host: JString<'local>,
+    server_port: jint,
+    tls_hostname: JString<'local>,
+    pinned_pubkeys: JString<'local>,
+    direct_host: JString<'local>,
+    direct_port: jint,
+) -> jint {
+    let args = env
+        .with_env(|env| -> jni::errors::Result<(String, Option<String>, Option<String>, Option<String>)>
+        {
+            let server_host = server_host.mutf8_chars(env)?.to_string();
+            let tls_hostname = optional_string(env, &tls_hostname)?;
+            let pinned_pubkeys = optional_string(env, &pinned_pubkeys)?;
+            let direct_host = optional_string(env, &direct_host)?;
+            Ok((server_host, tls_hostname, pinned_pubkeys, direct_host))
+        })
+        .into_outcome();
+    let (server_host, tls_hostname, pinned_pubkeys, direct_host) = match args {
+        Outcome::Ok(args) => args,
+        Outcome::Err(e) => {
+            logcat::log(logcat::LOG_ERROR, &format!("wgTlsProxyCreate: {e}"));
+            return -1;
+        }
+        Outcome::Panic(p) => {
+            logcat::log(
+                logcat::LOG_ERROR,
+                &format!("wgTlsProxyCreate panicked: {}", panic_to_message(p)),
+            );
+            return -1;
+        }
+    };
+
+    let server = match format!("{server_host}:{server_port}").parse::<SocketAddr>() {
+        Ok(addr) => addr,
+        Err(e) => {
+            logcat::log(
+                logcat::LOG_ERROR,
+                &format!("wgTlsProxyCreate: invalid proxy endpoint {server_host}:{server_port}: {e}"),
+            );
+            return -1;
+        }
+    };
+    let direct = match (direct_host, direct_port) {
+        (Some(host), port) if port > 0 => match format!("{host}:{port}").parse::<SocketAddr>() {
+            Ok(addr) => Some(addr),
+            Err(e) => {
+                logcat::log(
+                    logcat::LOG_ERROR,
+                    &format!("wgTlsProxyCreate: invalid direct endpoint {host}:{port}: {e}"),
+                );
+                return -1;
+            }
+        },
+        _ => None,
+    };
+    let pinned = pinned_pubkeys
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|pin| !pin.is_empty())
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+
+    let client = wireguard_proxy::race::Client::new(wireguard_proxy::race::Config {
+        // The WireGuard device's peer endpoint is pointed at this socket, so
+        // it must be reachable on all of the device's interfaces.
+        relay_bind: "0.0.0.0:0".parse().unwrap(),
+        server,
+        // The proxy always carries the traffic over TLS.
+        tls: true,
+        tls_hostname,
+        pinned_pubkeys: pinned,
+        direct,
+    });
+    match client {
+        Ok(client) => {
+            let handle = next_proxy_handle();
+            PROXIES.lock().insert(handle, client);
+            handle
+        }
+        Err(e) => {
+            logcat::log(logcat::LOG_ERROR, &format!("wgTlsProxyCreate: {e}"));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTlsProxyStart<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+) -> jni::sys::jboolean {
+    PROXIES
+        .lock()
+        .get(&handle)
+        .map(|client| client.start())
+        .unwrap_or(false)
+        .into()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTlsProxyGetEndpoint<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+) -> jstring {
+    let endpoint = PROXIES
+        .lock()
+        .get(&handle)
+        .and_then(|client| client.relay_endpoint().ok());
+    let Some(endpoint) = endpoint else {
+        return std::ptr::null_mut();
+    };
+    let endpoint = endpoint.to_string();
+    match env
+        .with_env(|env| -> jni::errors::Result<jstring> {
+            Ok(env.new_string(&endpoint)?.into_raw())
+        })
+        .into_outcome()
+    {
+        Outcome::Ok(js) => js,
+        Outcome::Err(e) => {
+            logcat::log(logcat::LOG_ERROR, &format!("wgTlsProxyGetEndpoint: {e}"));
+            std::ptr::null_mut()
+        }
+        Outcome::Panic(p) => {
+            logcat::log(
+                logcat::LOG_ERROR,
+                &format!("wgTlsProxyGetEndpoint panicked: {}", panic_to_message(p)),
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTlsProxyGetActivePath<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+) -> jint {
+    PROXIES
+        .lock()
+        .get(&handle)
+        .map(|client| client.active_path() as jint)
+        .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTlsProxyGetServerPin<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+) -> jstring {
+    let pin = PROXIES
+        .lock()
+        .get(&handle)
+        .and_then(|client| client.server_pin());
+    let Some(pin) = pin else {
+        return std::ptr::null_mut();
+    };
+    match env
+        .with_env(|env| -> jni::errors::Result<jstring> {
+            Ok(env.new_string(&pin)?.into_raw())
+        })
+        .into_outcome()
+    {
+        Outcome::Ok(js) => js,
+        Outcome::Err(e) => {
+            logcat::log(logcat::LOG_ERROR, &format!("wgTlsProxyGetServerPin: {e}"));
+            std::ptr::null_mut()
+        }
+        Outcome::Panic(p) => {
+            logcat::log(
+                logcat::LOG_ERROR,
+                &format!("wgTlsProxyGetServerPin panicked: {}", panic_to_message(p)),
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTlsProxySetFailureCallback<'local>(
+    mut env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+    callback: JObject<'local>,
+) {
+    // Clone the client out of the lock; the callback outlives the guard.
+    let Some(client) = PROXIES.lock().get(&handle).cloned() else {
+        return;
+    };
+    let result = env
+        .with_env(|env| -> jni::errors::Result<()> {
+            let callback = env.new_global_ref(&callback)?;
+            let vm = vm().clone();
+            client.set_failure_callback(Box::new(move || {
+                let result = vm.attach_current_thread_for_scope(
+                    |env| -> jni::errors::Result<()> {
+                        env.call_method(&callback, jni_str!("run"), jni_sig!("()V"), &[])
+                            .map(|_| ())
+                    },
+                );
+                if let Err(e) = result {
+                    logcat::log(
+                        logcat::LOG_ERROR,
+                        &format!("TLS proxy failure callback failed: {e}"),
+                    );
+                }
+            }));
+            Ok(())
+        })
+        .into_outcome();
+    match result {
+        Outcome::Ok(()) => {}
+        Outcome::Err(e) => logcat::log(logcat::LOG_ERROR, &format!("wgTlsProxySetFailureCallback: {e}")),
+        Outcome::Panic(p) => logcat::log(
+            logcat::LOG_ERROR,
+            &format!("wgTlsProxySetFailureCallback panicked: {}", panic_to_message(p)),
+        ),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_wireguard_android_backend_RustBackend_wgTlsProxyClose<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jint,
+) {
+    if let Some(client) = PROXIES.lock().remove(&handle) {
+        client.close();
     }
 }
 

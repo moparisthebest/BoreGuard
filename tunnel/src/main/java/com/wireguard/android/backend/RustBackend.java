@@ -57,7 +57,7 @@ public final class RustBackend implements Backend {
     @Nullable private Config currentConfig;
     @Nullable private Tunnel currentTunnel;
     private int currentTunnelHandle = -1;
-    private final Map<Key, TlsProxyClient> proxyClients = new HashMap<>();
+    private final Map<Key, TlsProxy> proxyClients = new HashMap<>();
     // The last SHA-256 SPKI pin observed for each proxied peer, keyed by the peer's public key.
     // Persisted to SharedPreferences and reloaded on construction, so the tunnel details screen can
     // still show (and copy) the pin after the tunnel is brought down or the app is restarted,
@@ -87,15 +87,63 @@ public final class RustBackend implements Backend {
 
     @Nullable private static native String wgGetConfig(int handle);
 
-    private static native int wgGetSocketV4(int handle);
-
-    private static native int wgGetSocketV6(int handle);
-
     private static native void wgTurnOff(int handle);
 
     private static native int wgTurnOn(String ifName, int tunFd, String settings);
 
     private static native String wgVersion();
+
+    private static native int wgTlsProxyCreate(String serverHost, int serverPort,
+            @Nullable String tlsHostname, @Nullable String pinnedPubkeys,
+            @Nullable String directHost, int directPort);
+
+    private static native boolean wgTlsProxyStart(int handle);
+
+    @Nullable private static native String wgTlsProxyGetEndpoint(int handle);
+
+    private static native int wgTlsProxyGetActivePath(int handle);
+
+    @Nullable private static native String wgTlsProxyGetServerPin(int handle);
+
+    private static native void wgTlsProxySetFailureCallback(int handle, Runnable callback);
+
+    private static native void wgTlsProxyClose(int handle);
+
+    /**
+     * A native "try UDP first" relay client for one proxied peer, created in a stopped state and
+     * started with {@link #wgTlsProxyStart(int)}. The app's own package is excluded from the
+     * tunnel, so none of the relay's sockets need {@link VpnService#protect(int)}: its traffic is
+     * never routed back into the TUN interface.
+     */
+    private static final class TlsProxy {
+        // The path values returned by wgTlsProxyGetActivePath(): which path
+        // most recently answered a handshake race.
+        private static final int PATH_UDP = 1;
+        private static final int PATH_TLS = 2;
+
+        private final int handle;
+
+        TlsProxy(final int handle) {
+            this.handle = handle;
+        }
+
+        void setFailureCallback(final Runnable callback) {
+            wgTlsProxySetFailureCallback(handle, callback);
+        }
+
+        int activePath() {
+            return wgTlsProxyGetActivePath(handle);
+        }
+
+        @Nullable
+        String serverPin() {
+            return wgTlsProxyGetServerPin(handle);
+        }
+
+        void close() {
+            wgTlsProxyClose(handle);
+        }
+    }
 
     /**
      * Method to get the names of running tunnels.
@@ -192,13 +240,13 @@ public final class RustBackend implements Backend {
         // Record the live transport state of proxied peers: whether their traffic currently
         // flows over direct UDP or the TLS proxy. Peers with no response yet on either path
         // keep no transport flag at all.
-        for (final Map.Entry<Key, TlsProxyClient> entry : proxyClients.entrySet()) {
-            final TlsProxyClient.ActivePath path = entry.getValue().getActivePath();
-            if (path == TlsProxyClient.ActivePath.UDP)
+        for (final Map.Entry<Key, TlsProxy> entry : proxyClients.entrySet()) {
+            final int path = entry.getValue().activePath();
+            if (path == TlsProxy.PATH_UDP)
                 stats.setDirectUdp(entry.getKey(), true);
-            else if (path == TlsProxyClient.ActivePath.TLS)
+            else if (path == TlsProxy.PATH_TLS)
                 stats.setDirectUdp(entry.getKey(), false);
-            final String pin = entry.getValue().getServerPin();
+            final String pin = entry.getValue().serverPin();
             if (pin != null && !pin.equals(lastServerPins.put(entry.getKey(), pin)))
                 persistServerPin(entry.getKey(), pin);
         }
@@ -443,14 +491,12 @@ public final class RustBackend implements Backend {
                     if (tun == null)
                         throw new BackendException(Reason.TUN_CREATION_ERROR);
 
-                    // Build the userspace config only now, after the VPN exists: when peers are
-                    // proxied over TLS, each of their endpoints is pointed at a local UDP relay
-                    // that forwards the packets to the peer's proxy server over TLS. The relays
-                    // must be created after establish(), because VpnService.protect() cannot
-                    // exempt a socket from a VPN that has not been established yet. Creating (and
-                    // connecting) the relays before establish() leaves their TCP sockets
-                    // unprotected, so once the VPN comes up the TLS connections are routed back
-                    // into the very tunnel they carry and stall.
+                    // When peers are proxied over TLS, each of their endpoints is pointed at a
+                    // local UDP relay that races the peer's proxy server against, optionally, a
+                    // direct UDP path to the peer. The relays' sockets do not need
+                    // VpnService.protect(): the app's own package is excluded from the tunnel,
+                    // so its traffic (including the relays') is never routed back into the TUN
+                    // interface.
                     final Map<Key, InetEndpoint> relayEndpoints = new HashMap<>();
                     for (final Peer peer : config.getPeers()) {
                         if (!peer.isProxiedTunnel())
@@ -465,16 +511,21 @@ public final class RustBackend implements Backend {
                         if (peer.isTryUdpFirst() && directEndpoint == null)
                             Log.w(TAG, "Peer " + peer.getPublicKey().toBase64()
                                     + " has no resolvable endpoint; not trying UDP first");
-                        final TlsProxyClient client;
-                        try {
-                            client = new TlsProxyClient(service, proxy,
-                                    peer.getProxyTlsHostname().orElse(null),
-                                    peer.getProxyPinnedPubkey().orElse(null),
-                                    directEndpoint);
-                        } catch (final Exception e) {
+                        final int handle = wgTlsProxyCreate(proxy.getHost(), proxy.getPort(),
+                                peer.getProxyTlsHostname().orElse(null),
+                                peer.getProxyPinnedPubkey().orElse(null),
+                                directEndpoint != null ? directEndpoint.getHost() : null,
+                                directEndpoint != null ? directEndpoint.getPort() : 0);
+                        if (handle < 0)
                             throw new BackendException(Reason.TLS_PROXY_ERROR,
-                                    e.getMessage() != null ? e.getMessage() : e.toString());
-                        }
+                                    "could not create the TLS proxy relay");
+                        // Registered before start, so any failure below lands in the outer
+                        // catch, which closes every relay through closeProxyClients().
+                        final TlsProxy client = new TlsProxy(handle);
+                        proxyClients.put(peer.getPublicKey(), client);
+                        if (!wgTlsProxyStart(handle))
+                            throw new BackendException(Reason.TLS_PROXY_ERROR,
+                                    "could not start the TLS proxy relay threads");
                         client.setFailureCallback(() -> new Handler(Looper.getMainLooper()).post(() -> {
                             if (tunnel == currentTunnel && currentTunnelHandle != -1) {
                                 Log.w(TAG, "TLS proxy connection failed; bringing tunnel down");
@@ -486,10 +537,13 @@ public final class RustBackend implements Backend {
                                 }
                             }
                         }));
-                        proxyClients.put(peer.getPublicKey(), client);
+                        final String relayEndpointString = wgTlsProxyGetEndpoint(handle);
+                        if (relayEndpointString == null)
+                            throw new BackendException(Reason.TLS_PROXY_ERROR,
+                                    "the TLS proxy relay endpoint is unavailable");
                         final InetEndpoint relayEndpoint;
                         try {
-                            relayEndpoint = client.getRelayEndpoint();
+                            relayEndpoint = InetEndpoint.parse(relayEndpointString);
                         } catch (final com.wireguard.config.ParseException e) {
                             throw new BackendException(Reason.TLS_PROXY_ERROR,
                                     e.getMessage() != null ? e.getMessage() : e.toString());
@@ -508,9 +562,6 @@ public final class RustBackend implements Backend {
 
                 currentTunnel = tunnel;
                 currentConfig = config;
-
-                service.protect(wgGetSocketV4(currentTunnelHandle));
-                service.protect(wgGetSocketV6(currentTunnelHandle));
             } catch (final Exception e) {
                 closeProxyClients();
                 throw e;
@@ -535,7 +586,7 @@ public final class RustBackend implements Backend {
     }
 
     private void closeProxyClients() {
-        for (final TlsProxyClient client : proxyClients.values())
+        for (final TlsProxy client : proxyClients.values())
             client.close();
         proxyClients.clear();
     }

@@ -44,17 +44,29 @@ CANON := /tmp/wg-boringtun-$(ANDROID_ARCH_NAME)
 CARGO_HOME_DIR = $(or $(CARGO_HOME),$(HOME)/.cargo)
 RUST_REMAP = --remap-path-prefix=$(CARGO_HOME_DIR)=/cargo
 
+# The canonical tree mirrors the checkout layout two levels up from this
+# directory: the boringtun bridge and its path dependency, wireguard-proxy,
+# are siblings there, so the bridge's Cargo.toml path dependency resolves
+# identically in the canonical tree.
+ROOT := $(CANON)/root
+
 # Refresh the canonical sources on every build. tar preserves mtimes, so
 # cargo's own freshness checks keep working across builds.
 .PHONY: FORCE
 FORCE:
 $(CANON)/.sync: FORCE
-	rm -rf "$(CANON)/tools"
-	mkdir -p "$(CANON)/tools"
+	rm -rf "$(ROOT)"
+	mkdir -p "$(ROOT)/wireguard-android/tunnel/tools"
 	tar -C "$(CURDIR)/.." \
 		--exclude=boringtun/target --exclude=boringtun/Cargo.lock \
 		--exclude=libwg-boringtun/build --exclude=libwg-boringtun/target \
-		-cf - boringtun libwg-boringtun | tar -C "$(CANON)/tools" -xf -
+		-cf - boringtun libwg-boringtun | tar -C "$(ROOT)/wireguard-android/tunnel/tools" -xf -
+	# The wireguard-proxy relay client, without its own target directory,
+	# git metadata, or lockfile (the bridge's Cargo.lock is authoritative).
+	tar -C "$(CURDIR)/../../../.." \
+		--exclude=wireguard-proxy/target --exclude=wireguard-proxy/.git \
+		--exclude=wireguard-proxy/Cargo.lock \
+		-cf - wireguard-proxy | tar -C "$(ROOT)" -xf -
 
 # llvm-ar does not take --target; plain archiving of relocatable objects is
 # the same for all Android ABIs.
@@ -101,8 +113,10 @@ $(STATIC_LIB): $(wildcard src/*.rs Cargo.toml Cargo.lock) \
     $(wildcard ../boringtun/Cargo.toml ../boringtun/src/lib.rs \
       ../boringtun/src/device/*.rs ../boringtun/src/noise/*.rs \
       ../boringtun/src/sleepyinstant/*.rs) \
+    $(wildcard ../../../../wireguard-proxy/Cargo.toml \
+      ../../../../wireguard-proxy/src/*.rs) \
     $(BUILDDIR)/$(RUST_TARGET).ready $(CANON)/.sync
-	cd "$(CANON)/tools/libwg-boringtun" && \
+	cd "$(ROOT)/wireguard-android/tunnel/tools/libwg-boringtun" && \
 		CARGO_TARGET_DIR=$(CANON) RUSTFLAGS="$(RUST_REMAP)" cargo build --release --lib --target $(RUST_TARGET)
 
 $(DESTDIR)/libwg-boringtun.so: $(STATIC_LIB)

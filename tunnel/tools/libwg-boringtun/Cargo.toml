@@ -16,3 +16,7 @@ jni = "0.22"
 libc = "0.2"
 parking_lot = "0.12"
 tracing = "0.1"
+# The "try UDP first" relay client that carries proxied peers. The ring
+# provider matches the one boringtun uses, so both share a single crypto
+# provider.
+wireguard-proxy = { path = "../../../../wireguard-proxy", default-features = false, features = ["ring"] }
