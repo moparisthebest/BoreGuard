@@ -51,6 +51,7 @@ dependencies = [
 [[package]]
 name = "boringtun"
 version = "0.7.1"
+source = "git+https://code.moparisthebest.com/ash/boringtun.git?branch=master#4f56671360ac12eb8f66d39b3da82317e755679"
 dependencies = [
  "aead",
  "base64 0.22.1",

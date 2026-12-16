@@ -10,7 +10,10 @@ name = "libwg_boringtun"
 crate-type = ["staticlib"]
 
 [dependencies]
-boringtun = { path = "../boringtun", default-features = false, features = ["device"] }
+# Our fork of boringtun 0.7.1 (https://code.moparisthebest.com/ash/boringtun),
+# carrying the Android device patches (device from an existing TUN fd, JNI
+# config string). The exact revision is pinned in Cargo.lock.
+boringtun = { git = "https://code.moparisthebest.com/ash/boringtun.git", branch = "master", default-features = false, features = ["device"] }
 hex = "0.4"
 jni = "0.22"
 libc = "0.2"

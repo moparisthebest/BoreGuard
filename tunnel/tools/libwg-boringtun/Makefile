@@ -45,23 +45,22 @@ CARGO_HOME_DIR = $(or $(CARGO_HOME),$(HOME)/.cargo)
 RUST_REMAP = --remap-path-prefix=$(CARGO_HOME_DIR)=/cargo
 
 # The canonical tree mirrors the checkout layout two levels up from this
-# directory, so the bridge's Cargo.toml path dependency on boringtun
-# resolves identically in the canonical tree.
+# directory, fixing every source path that feeds the build.
 ROOT := $(CANON)/root
 
 # Refresh the canonical sources on every build. tar preserves mtimes, so
-# cargo's own freshness checks keep working across builds. wireguard-proxy
-# is fetched by cargo as a git dependency (pinned in Cargo.lock), from under
-# the remapped cargo home, so it needs no copy here.
+# cargo's own freshness checks keep working across builds. boringtun and
+# wireguard-proxy are fetched by cargo as git dependencies (pinned in
+# Cargo.lock), from under the remapped cargo home, so they need no copy
+# here.
 .PHONY: FORCE
 FORCE:
 $(CANON)/.sync: FORCE
 	rm -rf "$(ROOT)"
 	mkdir -p "$(ROOT)/wireguard-android/tunnel/tools"
 	tar -C "$(CURDIR)/.." \
-		--exclude=boringtun/target --exclude=boringtun/Cargo.lock \
 		--exclude=libwg-boringtun/build --exclude=libwg-boringtun/target \
-		-cf - boringtun libwg-boringtun | tar -C "$(ROOT)/wireguard-android/tunnel/tools" -xf -
+		-cf - libwg-boringtun | tar -C "$(ROOT)/wireguard-android/tunnel/tools" -xf -
 
 # llvm-ar does not take --target; plain archiving of relocatable objects is
 # the same for all Android ABIs.
@@ -105,12 +104,11 @@ $(BUILDDIR)/$(RUST_TARGET).ready:
 endif
 
 $(STATIC_LIB): $(wildcard src/*.rs Cargo.toml Cargo.lock) \
-    $(wildcard ../boringtun/Cargo.toml ../boringtun/src/lib.rs \
-      ../boringtun/src/device/*.rs ../boringtun/src/noise/*.rs \
-      ../boringtun/src/sleepyinstant/*.rs) \
     $(BUILDDIR)/$(RUST_TARGET).ready $(CANON)/.sync
 	cd "$(ROOT)/wireguard-android/tunnel/tools/libwg-boringtun" && \
-		CARGO_TARGET_DIR=$(CANON) RUSTFLAGS="$(RUST_REMAP)" cargo build --release --lib --target $(RUST_TARGET)
+		CARGO_TARGET_DIR=$(CANON) RUSTFLAGS="$(RUST_REMAP)" \
+		CARGO_NET_GIT_FETCH_WITH_CLI=true \
+		cargo build --release --lib --target $(RUST_TARGET)
 
 $(DESTDIR)/libwg-boringtun.so: $(STATIC_LIB)
 	mkdir -p "$(DESTDIR)"
