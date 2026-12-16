@@ -110,9 +110,9 @@ $(BUILDDIR)/$(RUST_TARGET).ready:
 endif
 
 $(STATIC_LIB): $(wildcard src/*.rs Cargo.toml Cargo.lock) \
-    $(wildcard ../boringtun/Cargo.toml ../boringtun/src/lib.rs \
-      ../boringtun/src/device/*.rs ../boringtun/src/noise/*.rs \
-      ../boringtun/src/sleepyinstant/*.rs) \
+    $(wildcard ../boringtun/boringtun/Cargo.toml ../boringtun/boringtun/src/lib.rs \
+      ../boringtun/boringtun/src/device/*.rs ../boringtun/boringtun/src/noise/*.rs \
+      ../boringtun/boringtun/src/sleepyinstant/*.rs) \
     $(wildcard ../../../../wireguard-proxy/Cargo.toml \
       ../../../../wireguard-proxy/src/*.rs) \
     $(BUILDDIR)/$(RUST_TARGET).ready $(CANON)/.sync
