@@ -4,3 +4,6 @@
 [submodule "tunnel/tools/elf-cleaner"]
 	path = tunnel/tools/elf-cleaner
 	url = https://github.com/termux/termux-elf-cleaner
+[submodule "tunnel/tools/boringtun"]
+	path = tunnel/tools/boringtun
+	url = https://code.moparisthebest.com/ash/boringtun.git

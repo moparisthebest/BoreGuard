@@ -58,7 +58,7 @@ $(CANON)/.sync: FORCE
 	rm -rf "$(ROOT)"
 	mkdir -p "$(ROOT)/wireguard-android/tunnel/tools"
 	tar -C "$(CURDIR)/.." \
-		--exclude=boringtun/target --exclude=boringtun/Cargo.lock \
+		--exclude=boringtun/target --exclude=boringtun/Cargo.lock --exclude=boringtun/.git \
 		--exclude=libwg-boringtun/build --exclude=libwg-boringtun/target \
 		-cf - boringtun libwg-boringtun | tar -C "$(ROOT)/wireguard-android/tunnel/tools" -xf -
 	# The wireguard-proxy relay client, without its own target directory,
