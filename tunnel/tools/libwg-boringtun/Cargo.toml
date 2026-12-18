@@ -17,7 +17,7 @@ boringtun = { git = "https://code.moparisthebest.com/ash/boringtun.git", branch 
 hex = "0.4"
 jni = "0.22"
 libc = "0.2"
-parking_lot = "0.12"
+parking_lot = "0.13"
 tracing = "0.1"
 # The "try UDP first" relay client that carries proxied peers
 # (https://code.moparisthebest.com/ash/wireguard-proxy). The ring provider
