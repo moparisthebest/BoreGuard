@@ -54,7 +54,7 @@ dependencies = [
 [[package]]
 name = "boringtun"
 version = "0.7.1"
-source = "git+https://code.moparisthebest.com/ash/boringtun.git?branch=master#31f232ebf19895be1dc22c68a54c97534f335feb"
+source = "git+https://github.com/moparisthebest/boringtun.git?branch=master#31f232ebf19895be1dc22c68a54c97534f335feb"
 dependencies = [
  "aead",
  "base64",
@@ -854,7 +854,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "wireguard-proxy"
 version = "0.1.0"
-source = "git+https://code.moparisthebest.com/ash/wireguard-proxy.git?branch=try-udp-first-race#f3dc25ad0c5a4204a1b9391a05df004e81530703"
+source = "git+https://github.com/moparisthebest/wireguard-proxy.git?branch=try-udp-first-race#f3dc25ad0c5a4204a1b9391a05df004e81530703"
 dependencies = [
  "base64",
  "ring",

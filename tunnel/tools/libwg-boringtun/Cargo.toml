@@ -10,17 +10,17 @@ name = "libwg_boringtun"
 crate-type = ["staticlib"]
 
 [dependencies]
-# Our fork of boringtun 0.7.1 (https://code.moparisthebest.com/ash/boringtun),
+# Our fork of boringtun 0.7.1 (https://github.com/moparisthebest/boringtun),
 # carrying the Android device patches (device from an existing TUN fd, JNI
 # config string). The exact revision is pinned in Cargo.lock.
-boringtun = { git = "https://code.moparisthebest.com/ash/boringtun.git", branch = "master", default-features = false, features = ["device"] }
+boringtun = { git = "https://github.com/moparisthebest/boringtun.git", branch = "master", default-features = false, features = ["device"] }
 hex = "0.4"
 jni = "0.22"
 libc = "0.2"
 parking_lot = "0.13"
 tracing = "0.1"
 # The "try UDP first" relay client that carries proxied peers
-# (https://code.moparisthebest.com/ash/wireguard-proxy). The ring provider
+# (https://github.com/moparisthebest/wireguard-proxy). The ring provider
 # matches the one boringtun uses, so both share a single crypto provider.
 # The exact revision is pinned in Cargo.lock.
-wireguard-proxy = { git = "https://code.moparisthebest.com/ash/wireguard-proxy.git", branch = "try-udp-first-race", default-features = false, features = ["ring"] }
+wireguard-proxy = { git = "https://github.com/moparisthebest/wireguard-proxy.git", branch = "try-udp-first-race", default-features = false, features = ["ring"] }

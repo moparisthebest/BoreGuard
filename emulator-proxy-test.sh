@@ -133,9 +133,9 @@ sleep 2
 # Locate the app package and its launcher activity.
 if [ -z "$PKG" ]; then
     PKG=$(adb shell pm list packages | sed 's/^package://' \
-        | grep -i wireguard | sort | head -1)
+        | grep -iE 'wireguard|boreguard' | sort | head -1)
 fi
-[ -n "$PKG" ] || die "no installed package matching 'wireguard' (set PKG=...)"
+[ -n "$PKG" ] || die "no installed package matching 'wireguard' or 'boreguard' (set PKG=...)"
 ACTIVITY=$(adb shell cmd package resolve-activity --brief "$PKG" | tail -1)
 case "$ACTIVITY" in
     */*) : ;;
