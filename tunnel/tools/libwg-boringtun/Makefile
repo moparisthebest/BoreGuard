@@ -68,6 +68,12 @@ export AR_$(RUST_TARGET_ENV) := $(CMAKE_AR)
 
 STATIC_LIB := $(CANON)/$(RUST_TARGET)/release/liblibwg_boringtun.a
 
+# Pin the Rust toolchain version: F-Droid's build server installs whatever
+# `stable` is at build time unless pinned, and different rustc versions emit
+# different code (and reject different Cargo.lock versions).
+RUST_TOOLCHAIN := 1.99.0
+export RUSTUP_TOOLCHAIN := $(RUST_TOOLCHAIN)
+
 # Use the system Rust toolchain if one is available; otherwise install a
 # hermetic one into the Gradle user home, like the Go toolchain used to be.
 # rustup verifies downloaded components against the sha256 hashes published
@@ -86,7 +92,7 @@ $(CARGO_HOME)/bin/rustup:
 	flock "$@.lock" -c ' \
 	[ -f "$(CARGO_HOME)/bin/rustup.done" ] && exit 0; \
 	curl --fail --silent -o "$@.sh" "https://sh.rustup.rs" && \
-	sh "$@.sh" -y --no-modify-path --profile minimal --default-toolchain stable && \
+	sh "$@.sh" -y --no-modify-path --profile minimal --default-toolchain $(RUST_TOOLCHAIN) && \
 	touch "$(CARGO_HOME)/bin/rustup.done"'
 RUSTUP := $(CARGO_HOME)/bin/rustup
 

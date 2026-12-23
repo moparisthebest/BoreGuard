@@ -1,0 +1,4 @@
+# Pinned for reproducible builds (see Makefile and F-Droid Reproducible Builds).
+[toolchain]
+channel = "1.99.0"
+profile = "minimal"

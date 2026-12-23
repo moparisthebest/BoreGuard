@@ -1,0 +1,27 @@
+# F-Droid metadata for BoreGuard. The authoritative build recipe lives in
+# fdroiddata/metadata/com.moparisthebest.boreguard.yml; see F-DROID.md.
+Categories:
+  - Internet
+  - Security
+  - Network
+License: Apache-2.0
+AuthorName: moparisthebest
+AuthorWebSite: https://moparisthebest.com
+WebSite: https://github.com/moparisthebest/boreguard
+SourceCode: https://github.com/moparisthebest/boreguard
+IssueTracker: https://github.com/moparisthebest/boreguard/issues
+AutoName: BoreGuard
+
+RepoType: git
+Repo: https://github.com/moparisthebest/boreguard.git
+
+Binaries: https://github.com/moparisthebest/BoreGuard/releases/download/v1.0.20260315-beta/BoreGuard-v1.0.20260315-beta.apk
+AllowedAPKSigningKeys: 2c9b2ff220457a30f48ffecf8f926e265d78ebe565cba5ad11f5c4719fa7fc44
+
+MaintainerNotes: |
+  Build with `gradle: yes`, `submodules: true`, `ndk: 28.2.13676358`, JDK 25,
+  Rust 1.99.0 (pinned in Makefile and rust-toolchain.toml), and
+  `CARGO_NET_GIT_FETCH_WITH_CLI=true`. The unsigned APK is reproducible and
+  matches the signed GitHub release APK minus its APK Signing Block
+  (apksigcopier-compatible; signed with apksigner --alignment-preserved).
+  See F-DROID.md for the full fdroiddata build block and verification steps.

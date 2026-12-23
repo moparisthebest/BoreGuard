@@ -15,12 +15,18 @@ BoreGuard is a rebranded fork of the [WireGuard](https://www.wireguard.com/) And
 ```
 $ git clone --recurse-submodules https://github.com/moparisthebest/boreguard
 $ cd boreguard
-$ ./gradlew assembleRelease
+$ CARGO_NET_GIT_FETCH_WITH_CLI=true ./gradlew --no-daemon clean :ui:assembleRelease
 ```
 
-A fresh clone builds out of the box: if a gitignored `keystore.properties` is present, release builds are signed with that keystore; otherwise an unsigned APK is produced so CI and fresh clones still build.
+All submodules and Rust dependencies are fetched from GitHub, so a fresh clone builds with only GitHub access. If a gitignored `keystore.properties` is present, release builds are signed with that keystore; otherwise an unsigned APK is produced so CI and fresh clones still build.
+
+The build is reproducible: JDK 25, NDK 28.2.13676358, Rust 1.99.0 (pinned in `tunnel/tools/libwg-boringtun/Makefile` and `rust-toolchain.toml`), canonical native source paths, `--remap-path-prefix`, `--build-id=none`, `codegen-units = 1`, and deterministic R8 rules. See [F-DROID.md](F-DROID.md) for the exact F-Droid build recipe, signature-copy verification and submission metadata (`fastlane/` and `.fdroid.yml`).
 
 macOS users may need [flock(1)](https://github.com/discoteq/flock).
+
+## License
+
+BoreGuard is licensed under Apache-2.0 (`COPYING`), including the tunnel-boring-machine mascot artwork. Portions are derived from WireGuard for Android (Apache-2.0) and include `wireguard-tools` (GPL-2.0) as a separately built executable.
 
 ## Testing
 

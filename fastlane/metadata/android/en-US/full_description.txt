@@ -1,0 +1,7 @@
+BoreGuard is a free, open-source Android GUI for the WireGuard VPN protocol. It uses the kernel WireGuard implementation when the device supports it and falls back to a userspace BoringTun implementation otherwise, so it works on any modern Android device without root access.
+
+This fork adds support for routing tunnels through a TLS proxy (trying UDP first and falling back to TLS when plain UDP is blocked), along with per-peer routing and buffer handling improvements. The upstream update check and donation prompts have been removed.
+
+BoreGuard has its own application ID, name and tunnel-boring-machine mascot, and builds its Rust tunnel library from source using a pinned Rust toolchain for reproducible builds.
+
+No advertising, analytics, tracking or Google Play Services. Licensed under Apache-2.0. Source code and issue tracker: https://github.com/moparisthebest/boreguard

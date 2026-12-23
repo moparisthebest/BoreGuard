@@ -1,0 +1,7 @@
+BoreGuard es una interfaz Android libre y de código abierto para el protocolo VPN WireGuard. Utiliza la implementación del kernel cuando el dispositivo la admite y, en caso contrario, recurre a una implementación de espacio de usuario basada en BoringTun, por lo que funciona sin root en cualquier dispositivo Android moderno.
+
+Este derivado añade compatibilidad para enrutar túneles a través de un proxy TLS (intenta UDP primero y usa TLS si el UDP simple está bloqueado), además de mejoras en el enrutamiento por par y en la gestión de búferes. Se han eliminado la comprobación de actualizaciones y los avisos de donación del proyecto original.
+
+BoreGuard tiene su propio identificador de paquete, nombre y mascota de tuneladora. La biblioteca Rust del túnel se compila desde el código fuente con una versión fija de Rust para compilaciones reproducibles.
+
+Sin publicidad, análisis, rastreo ni Google Play Services. Licencia: Apache-2.0. Código fuente e incidencias: https://github.com/moparisthebest/boreguard

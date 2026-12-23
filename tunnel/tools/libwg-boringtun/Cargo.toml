@@ -24,3 +24,7 @@ tracing = "0.1"
 # matches the one boringtun uses, so both share a single crypto provider.
 # The exact revision is pinned in Cargo.lock.
 wireguard-proxy = { git = "https://github.com/moparisthebest/wireguard-proxy.git", branch = "try-udp-first-race", default-features = false, features = ["ring"] }
+
+# Avoid CPU-count-dependent codegen partitioning (F-Droid Reproducible Builds).
+[profile.release]
+codegen-units = 1

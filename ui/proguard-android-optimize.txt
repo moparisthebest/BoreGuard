@@ -24,6 +24,12 @@
 
 -keep class androidx.annotation.Keep
 
+# R8's ServiceLoader optimization can produce a non-deterministic static list
+# of implementations on different build machines; keep these entries verbatim
+# so the kotlinx-coroutines ServiceLoader registrations stay reproducible.
+-keep class kotlinx.coroutines.CoroutineExceptionHandler
+-keep class kotlinx.coroutines.internal.MainDispatcherFactory
+
 -keep @androidx.annotation.Keep class * {*;}
 
 -keepclasseswithmembers class * {

@@ -1,0 +1,7 @@
+BoreGuard initial release, based on upstream WireGuard 1.0.20260315.
+
+- New BoreGuard name, package and tunnel-boring-machine mascot
+- TLS proxy support (UDP-first, TLS fallback) where plain UDP is blocked
+- Per-peer routing and buffer handling improvements
+- Latest Rust dependencies (boringtun fork and wireguard-proxy)
+- Upstream update check and donation prompts removed
