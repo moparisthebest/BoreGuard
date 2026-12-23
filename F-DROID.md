@@ -46,15 +46,31 @@ apksigcopier compare \
   --unsigned ui/build/outputs/apk/release/ui-release-unsigned.apk
 ```
 
-The release APK is signed with `apksigner` from build-tools 34, or from build-tools >= 35 with
-`--alignment-preserved`, so the APK signature can be copied by `apksigcopier` (see F-Droid's
-[Reproducible Builds](https://f-droid.org/docs/Reproducible_Builds/) docs). Signing certificate
+The release APK is signed with `apksigner` from Android build-tools 37 (or any >= 35) with:
+
+```sh
+apksigner sign --alignment-preserved \
+  --v1-signing-enabled=false \
+  --v2-signing-enabled=true \
+  --v3-signing-enabled=true \
+  --ks keystore/release.jks --ks-key-alias <alias> \
+  --out BoreGuard-v1.0.20260315-beta.apk \
+  ui/build/outputs/apk/release/ui-release-unsigned.apk
+```
+
+`--alignment-preserved` keeps the source APK's native-library alignment (adding only zero
+padding before the APK Signing Block), and v1 (JAR) signing is disabled because it appends
+`META-INF` entries that would break the "signed APK minus signature block equals unsigned
+APK" property that `apksigcopier` (and F-Droid's build verification) require (see F-Droid's
+[Reproducible Builds](https://f-droid.org/docs/Reproducible_Builds/) docs). v2/v3-only signing
+covers all devices since `minSdk = 24`. Verified: stripping the alignment padding and APK
+Signing Block from the published APK yields the exact unsigned bytes. Signing certificate
 SHA-256: `2c9b2ff220457a30f48ffecf8f926e265d78ebe565cba5ad11f5c4719fa7fc44`.
 
 ## fdroiddata build metadata
 
-Suggested `metadata/com.moparisthebest.boreguard.yml` merge request (replace `commit` with the full
-commit hash of the `v1.0.20260315` tag; F-Droid requires a full hash rather than a tag name):
+Suggested `metadata/com.moparisthebest.boreguard.yml` merge request (F-Droid requires a full
+commit hash for `commit`, not a tag name):
 
 ```yaml
 Categories:
@@ -75,7 +91,7 @@ Repo: https://github.com/moparisthebest/boreguard.git
 Builds:
   - versionName: 1.0.20260315
     versionCode: 519
-    commit: <full commit hash of v1.0.20260315>
+    commit: f8d9e0b2b5d57217674af6b4f71217d01f2c6279
     submodules: true
     ndk: 28.2.13676358
     gradle:
